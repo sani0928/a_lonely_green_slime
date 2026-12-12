@@ -14,10 +14,11 @@ const WORLD_SIZE = 3200;
 const MAX_SECONDS = 60 * 60;
 const CLEAR_SECONDS = 15 * 60;
 const TICK_SECONDS = 1 / 20;
+const CHECKPOINT_VERSION = 1;
 
 export class EventGameCore {
   constructor(seed, restored = null) {
-    this.random = createSeededRandom(seed);
+    this.random = createSeededRandom(seed, restored?.randomState);
     this.seed = seed;
     const runState = createRunState();
     this.elapsed = runState.elapsedTime;
@@ -225,9 +226,13 @@ export class EventGameCore {
   }
 
   result() {
-    const isClear = this.elapsed >= CLEAR_SECONDS;
-    const score = isClear ? Math.round(this.score * 1.5) : this.score;
-    return { score, play_seconds: Math.min(MAX_SECONDS, Number(this.elapsed.toFixed(2))), is_clear: isClear, state: this.snapshot() };
+    return EventGameCore.resultFromSnapshot(this.snapshot(), this.elapsed);
+  }
+
+  static resultFromSnapshot(state, elapsed = state.elapsed) {
+    const isClear = elapsed >= CLEAR_SECONDS;
+    const score = isClear ? Math.round(state.score * 1.5) : state.score;
+    return { score, play_seconds: Math.min(MAX_SECONDS, state.elapsed), is_clear: isClear, state };
   }
 
   snapshot() {
@@ -242,12 +247,44 @@ export class EventGameCore {
     };
   }
 
+  serializeCheckpoint() {
+    return JSON.stringify({
+      version: CHECKPOINT_VERSION,
+      elapsed: this.elapsed,
+      score: this.score,
+      kills: this.killCount,
+      player: this.player,
+      cells: this.cells,
+      input: this.input,
+      enemies: this.enemies,
+      enemyProjectiles: this.enemyProjectiles,
+      cellProjectiles: this.cellProjectiles,
+      coins: this.coins,
+      items: this.items,
+      nextEnemyId: this.nextEnemyId,
+      nextEntityId: this.nextEntityId,
+      nextItemKillThreshold: this.nextItemKillThreshold,
+      spawnAccumulator: this.spawnAccumulator,
+      finished: this.finished,
+      pendingChoice: this.pendingChoice,
+      attackUpgradeCount: this.attackUpgradeCount,
+      randomState: this.random.getState(),
+    });
+  }
+
   restore(state) {
+    if (state.version !== CHECKPOINT_VERSION) throw new Error(`Unsupported event checkpoint version: ${state.version}`);
+    if (!Number.isFinite(state.randomState) || !Number.isFinite(state.spawnAccumulator) || state.spawnAccumulator < 0 ||
+        !Number.isSafeInteger(state.nextEnemyId) || state.nextEnemyId < 1 ||
+        !Number.isSafeInteger(state.nextEntityId) || state.nextEntityId < 1) {
+      throw new Error("Invalid event checkpoint counters or random state");
+    }
     this.elapsed = Number(state.elapsed) || 0;
     this.score = Number(state.score) || 0;
     this.killCount = Number(state.kills) || 0;
     this.player = { ...this.player, ...(state.player || {}) };
     this.cells = { ...this.cells, ...(state.cells || {}) };
+    this.setInput(state.input);
     this.enemies = Array.isArray(state.enemies)
       ? state.enemies.map((enemy) => ({ ...enemy, enemyType: enemy.enemyType || enemy.type }))
       : [];
@@ -255,10 +292,11 @@ export class EventGameCore {
     this.cellProjectiles = Array.isArray(state.cellProjectiles) ? state.cellProjectiles.map((projectile) => ({ ...projectile })) : [];
     this.coins = Array.isArray(state.coins) ? state.coins.map((coin) => ({ ...coin })) : [];
     this.items = Array.isArray(state.items) ? state.items.map((item) => ({ ...item })) : [];
-    this.nextEnemyId = this.enemies.reduce((max, enemy) => Math.max(max, enemy.id || 0), 0) + 1;
-    this.nextEntityId = Math.max(this.nextEnemyId, this.enemyProjectiles.reduce((max, projectile) => Math.max(max, projectile.id || 0), 0) + 1);
+    this.nextEnemyId = state.nextEnemyId;
+    this.nextEntityId = state.nextEntityId;
+    this.spawnAccumulator = state.spawnAccumulator;
     this.finished = Boolean(state.finished);
-    this.pendingChoice = Array.isArray(state.pendingChoice) ? state.pendingChoice : null;
+    this.pendingChoice = Array.isArray(state.pendingChoice) ? [...state.pendingChoice] : null;
     this.attackUpgradeCount = Number(state.attackUpgradeCount) || 0;
     this.nextItemKillThreshold = Number(state.nextItemKillThreshold) || this.nextItemKillThreshold;
   }

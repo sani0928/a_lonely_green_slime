@@ -59,7 +59,9 @@ jobs:
           cache-from: type=gha,scope=event-server
           cache-to: type=gha,scope=event-server,mode=max,ignore-error=true
       - name: Run tests inside the deployment image
-        run: docker run --rm slime-event-server:ci npm test
+        env:
+          EVENT_TEST_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports['6379'] }}/15
+        run: docker run --rm --network host -e EVENT_TEST_REDIS_URL slime-event-server:ci npm test
       - name: Start the deployment image and check /health
         shell: bash
         env:

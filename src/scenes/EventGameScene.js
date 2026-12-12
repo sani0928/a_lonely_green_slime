@@ -1,5 +1,5 @@
 import GameScene from "./GameScene.js";
-import { createEventEntry } from "../api/eventApi.js";
+import { resumeEventRun, storeEventRun } from "../api/eventApi.js";
 import * as HudSystem from "../systems/hudSystem.js";
 import { cellPosition } from "../core/cellRules.js";
 import {
@@ -10,6 +10,10 @@ import {
 } from "../render/entitySprites.js";
 import { getLocale, t } from "../i18n.js";
 
+const reconnectWindowMs = 30_000;
+const connectAttemptMs = 5_000;
+const saveWaitMs = 5 * 60_000;
+
 /** Renders validated server snapshots with the exact regular GameScene UI. */
 export default class EventGameScene extends GameScene {
   constructor() {
@@ -18,11 +22,16 @@ export default class EventGameScene extends GameScene {
 
   create(entry) {
     super.create({ serverControlled: true });
-    this.entry = entry;
+    this.runId = entry.run_id;
+    storeEventRun(this.runId);
     this.inputState = { up: false, down: false, left: false, right: false };
     this.inputSequence = 0;
     this.lastInputSentAt = 0;
-    this.retrying = false;
+    this.reconnectDeadline = 0;
+    this.reconnectTimer = null;
+    this.reconnectRequest = null;
+    this.saveTimer = null;
+    this.acceptsInput = false;
     this.leaving = false;
     this.hasServerSnapshot = false;
     this.serverEnemySprites = new Map();
@@ -34,30 +43,92 @@ export default class EventGameScene extends GameScene {
     this.eventNoticeText = this.add.text(16, 16, t("event.serverAuthoritative"), {
       fontFamily: "Mulmaru", fontSize: "14px", color: "#9dffb1",
     }).setScrollFactor(0).setDepth(100);
-    this.connect(entry);
-    this.events.once("shutdown", () => this.socket?.close());
+    this.events.once("shutdown", () => {
+      this.leaving = true;
+      clearTimeout(this.reconnectTimer);
+      clearTimeout(this.saveTimer);
+      this.reconnectRequest?.abort();
+      this.socket?.close();
+    });
+    if (entry.ticket) this.connect(entry);
+    else this.retryConnection();
   }
 
   connect(entry) {
     if (!entry?.ws_url) return this.returnToMenu(t("event.webSocketNotConfigured"));
-    this.socket = new WebSocket(entry.ws_url);
-    this.socket.onopen = () => this.socket.send(JSON.stringify({ type: "auth", ticket: entry.ticket }));
-    this.socket.onmessage = ({ data }) => {
+    const socket = new WebSocket(entry.ws_url);
+    this.socket = socket;
+    const remaining = this.reconnectDeadline ? this.reconnectDeadline - performance.now() : connectAttemptMs;
+    const timer = setTimeout(() => socket.close(), Math.min(connectAttemptMs, Math.max(0, remaining)));
+    socket.onopen = () => socket.send(JSON.stringify({ type: "auth", ticket: entry.ticket }));
+    socket.onmessage = ({ data }) => {
+      if (this.leaving || this.socket !== socket) return;
       const message = JSON.parse(data);
+      if (message.type === "ready" || message.type === "saving") {
+        clearTimeout(timer);
+        this.reconnectDeadline = 0;
+        this.acceptsInput = message.type === "ready";
+      }
+      if (message.type === "ready") {
+        this.inputSequence = message.last_input_sequence ?? this.inputSequence;
+        this.lastInputSentAt = -Infinity;
+        this.eventNoticeText.setText(t("event.serverAuthoritative"));
+      }
       if (message.type === "ready" || message.type === "state") this.applyServerState(message.state);
-      if (message.type === "finished") this.returnToMenu(t("event.finished", { score: message.result.score.toLocaleString(getLocale()) }));
-      if (message.type === "error") this.returnToMenu(t("event.runEnded"));
+      if (message.type === "saving") {
+        this.saveTimer ??= setTimeout(() => this.returnToMenu(t("event.saveFailed")), saveWaitMs);
+        this.eventNoticeText.setText(t(message.status === "retrying" ? "event.retryingSave" : "event.saving"));
+      }
+      if (message.type === "finished") this.showResult(message.result);
+      if (message.type === "save_failed") this.returnToMenu(t("event.saveFailed"));
     };
-    this.socket.onclose = () => this.retryConnection();
+    socket.onclose = ({ code }) => {
+      clearTimeout(timer);
+      if (this.leaving || this.socket !== socket) return;
+      if (code === 4003 || code === 4004) return this.returnToMenu(t("event.runEnded"));
+      if (this.reconnectDeadline) this.scheduleReconnect();
+      else this.retryConnection();
+    };
   }
 
   async retryConnection() {
-    if (this.leaving || this.retrying || !this.scene.isActive("EventGame")) return;
-    this.retrying = true;
-    this.eventNoticeText?.setText(t("event.reconnecting"));
-    try { this.connect(await createEventEntry()); }
-    catch { this.returnToMenu(t("event.reconnectFailed")); }
-    finally { this.retrying = false; }
+    if (this.leaving || this.reconnectRequest || this.reconnectTimer !== null) return;
+    this.acceptsInput = false;
+    const now = performance.now();
+    if (!this.reconnectDeadline) this.reconnectDeadline = now + reconnectWindowMs;
+    const remaining = this.reconnectDeadline - now;
+    if (remaining <= 0) return this.returnToMenu(t("event.reconnectFailed"));
+    this.eventNoticeText.setText(t("event.reconnecting"));
+    const controller = new AbortController();
+    this.reconnectRequest = controller;
+    const attempt = setTimeout(() => controller.abort(), Math.min(connectAttemptMs, remaining));
+    try {
+      const entry = await resumeEventRun(this.runId, controller.signal);
+      if (this.leaving || this.reconnectRequest !== controller) return;
+      if (entry.result) this.showResult(entry.result);
+      else this.connect(entry);
+    } catch (error) {
+      if (this.leaving || this.reconnectRequest !== controller) return;
+      if (error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429) {
+        return this.returnToMenu(t("event.runEnded"));
+      }
+      this.scheduleReconnect();
+    } finally {
+      clearTimeout(attempt);
+      if (this.reconnectRequest === controller) this.reconnectRequest = null;
+    }
+  }
+
+  scheduleReconnect() {
+    const delay = Math.max(0, Math.min(750, this.reconnectDeadline - performance.now()));
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.retryConnection();
+    }, delay);
+  }
+
+  showResult(result) {
+    this.returnToMenu(t("event.finished", { score: result.score.toLocaleString(getLocale()) }));
   }
 
   applyServerState(state) {
@@ -193,7 +264,7 @@ export default class EventGameScene extends GameScene {
       right: this.cursors.right.isDown || this.wasd.right.isDown,
     };
     const changed = Object.keys(next).some((key) => next[key] !== this.inputState[key]);
-    if ((changed || time - this.lastInputSentAt > 250) && this.socket?.readyState === WebSocket.OPEN) {
+    if (this.acceptsInput && (changed || time - this.lastInputSentAt > 250) && this.socket?.readyState === WebSocket.OPEN) {
       this.inputState = next;
       this.lastInputSentAt = time;
       this.socket.send(JSON.stringify({ type: "input", sequence: ++this.inputSequence, keys: next }));
@@ -207,6 +278,7 @@ export default class EventGameScene extends GameScene {
   returnToMenu(message) {
     if (this.leaving) return;
     this.leaving = true;
+    storeEventRun(null);
     this.socket?.close();
     window.alert(message);
     this.scene.start("MainMenu");

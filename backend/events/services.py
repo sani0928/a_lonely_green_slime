@@ -18,6 +18,7 @@ CONSENT_VERSION = "event-v1"
 MAX_RUN_SECONDS = 60 * 60
 ENTRY_CLOSE_OFFSET = timedelta(hours=1)
 TICKET_TTL_SECONDS = 60
+RUN_STATE_TTL_SECONDS = 3900
 
 
 def current_window(now=None):
@@ -50,13 +51,24 @@ def event_status(now=None):
 def redis_client():
     if not settings.EVENT_REDIS_URL:
         raise RuntimeError("EVENT_REDIS_URL is required for event play.")
-    return Redis.from_url(settings.EVENT_REDIS_URL, decode_responses=True)
+    return Redis.from_url(settings.EVENT_REDIS_URL, decode_responses=True, socket_connect_timeout=3, socket_timeout=3)
 
 
-def make_ticket(run):
+def make_ticket(run, *, resume):
     token = secrets.token_urlsafe(48)
-    payload = json.dumps({"run_id": str(run.id), "user_id": run.user_id, "event_id": run.event_id, "seed": run.seed})
-    redis_client().set(f"event:ticket:{token}", payload, ex=TICKET_TTL_SECONDS, nx=True)
+    started_at_ms = int(run.started_at.timestamp() * 1000)
+    payload = json.dumps({
+        "run_id": str(run.id), "user_id": run.user_id, "event_id": run.event_id,
+        "seed": run.seed, "started_at_ms": started_at_ms, "resume": resume,
+    })
+    with redis_client().pipeline() as pipe:
+        if not resume:
+            # Reserve the admitted run before its first WebSocket connection.
+            # NX preserves any gameplay checkpoint that already exists.
+            initial = json.dumps({"seed": run.seed, "startedAt": started_at_ms})
+            pipe.set(f"event:run:{run.id}", initial, ex=RUN_STATE_TTL_SECONDS, nx=True)
+        pipe.set(f"event:ticket:{token}", payload, ex=TICKET_TTL_SECONDS, nx=True)
+        pipe.execute()
     return token
 
 
