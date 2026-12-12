@@ -1,6 +1,6 @@
 /** 게임 에셋 preload (스프라이트, 오디오, 런타임 텍스처) */
 import { USE_PIXEL_SPRITES } from "../config/constants.js";
-import { loadDeferredBgm } from "../systems/bgmSystem.js";
+import { loadDeferredBgm, registerBgmSources } from "../systems/bgmSystem.js";
 import { attachLoadingScreen } from "./loadingScreen.js";
 
 // 상대 경로는 main.js의 loader.baseURL("/") 기준으로 풀려 /ko/에서도 같은 파일을 가리킨다.
@@ -40,6 +40,9 @@ export const DEFERRED_GAME_BGM = [
   { key: "bgm_game_phase3", url: "assets/audio/game_bgm_phase3.mp3" },
 ];
 
+/** BGM은 없으면 음악 없이 진행할 수 있으므로 로딩 실패로 보지 않는다. */
+const isBgmFile = (file) => file.type === "audio" && String(file.key).startsWith("bgm_");
+
 /** 메인 메뉴 preload. 메뉴 BGM은 화면을 띄운 뒤 백그라운드로 받는다. */
 export function preloadMenu(scene) {
   if (USE_PIXEL_SPRITES) {
@@ -53,7 +56,9 @@ export function preloadMenu(scene) {
     scene.load.audio(key, url);
   }
 
-  attachLoadingScreen(scene, { messageKey: "loading.menu" });
+  // create()의 playSceneBgm이 곧바로 요청할 수 있도록 출처를 먼저 등록한다.
+  registerBgmSources([MENU_BGM]);
+  attachLoadingScreen(scene, { messageKey: "loading.menu", isOptionalFile: isBgmFile });
   scene.events?.once?.("create", () => loadDeferredBgm(scene, [MENU_BGM]));
 }
 
@@ -130,7 +135,9 @@ export function preloadGame(scene) {
   }
   scene.load.audio(GAME_BGM_PHASE1.key, GAME_BGM_PHASE1.url);
 
-  attachLoadingScreen(scene, { messageKey: "loading.game" });
+  // Phase1 BGM은 실패해도 진행하고, 재생할 때 bgmSystem이 다시 받는다.
+  registerBgmSources([GAME_BGM_PHASE1, ...DEFERRED_GAME_BGM]);
+  attachLoadingScreen(scene, { messageKey: "loading.game", isOptionalFile: isBgmFile });
   // Phase2·3 BGM은 플레이가 시작된 뒤 백그라운드로 받는다.
   scene.events?.once?.("create", () => loadDeferredBgm(scene, DEFERRED_GAME_BGM));
 }

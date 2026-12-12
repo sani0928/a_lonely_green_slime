@@ -1,14 +1,58 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { beforeEach } from "node:test";
 
-import { installMemoryLocalStorage, createFakeScene, createFakeLoadingDocument } from "./fakes.js";
+import {
+  createControlledFetch,
+  createFakeLoadingDocument,
+  createFakeScene,
+  createManualTimers,
+  flush,
+  installMemoryLocalStorage,
+} from "./fakes.js";
 
 installMemoryLocalStorage();
 const { attachLoadingScreen, toLoadingPercent } = await import("../../src/loader/loadingScreen.js");
-const { preloadGame, preloadMenu, DEFERRED_GAME_BGM } = await import("../../src/loader/assetLoader.js");
+const { preloadGame, preloadMenu } = await import("../../src/loader/assetLoader.js");
+const { configureBgmLoading } = await import("../../src/systems/bgmSystem.js");
 
 const identity = (key) => key;
-const isHidden = (els) => els["loading-screen"].classList.contains("is-hidden");
+const isHidden = (els, id = "loading-screen") => els[id].classList.contains("is-hidden");
+const STALL_MS = 500;
+
+let net;
+
+beforeEach(() => {
+  configureBgmLoading();
+  net = createControlledFetch();
+  const bgmTimers = createManualTimers();
+  configureBgmLoading({
+    fetch: net.fetch,
+    decode: async () => ({}),
+    setTimeout: bgmTimers.setTimeout,
+    clearTimeout: bgmTimers.clearTimeout,
+  });
+});
+
+/** 파일 두 개를 큐에 넣고 로딩 화면을 붙인 상태. */
+function attachWithTwoFiles(extra = {}) {
+  const fake = createFakeScene();
+  const { doc, els } = createFakeLoadingDocument();
+  const timers = createManualTimers();
+  fake.loader.audio("a", "/a.mp3");
+  fake.loader.audio("bgm_x", "/bgm.mp3");
+  let reloads = 0;
+  attachLoadingScreen(fake.scene, {
+    doc,
+    translate: identity,
+    messageKey: "loading.game",
+    stallTimeoutMs: STALL_MS,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    reload: () => reloads++,
+    ...extra,
+  });
+  return { ...fake, els, timers, reloads: () => reloads };
+}
 
 test("loading percent is clamped and rounded", () => {
   assert.equal(toLoadingPercent(0), 0);
@@ -19,11 +63,7 @@ test("loading percent is clamped and rounded", () => {
 });
 
 test("loading screen follows real loader progress and hides on complete", () => {
-  const { scene, loader } = createFakeScene();
-  const { doc, els } = createFakeLoadingDocument();
-  loader.audio("a", "/a.mp3");
-  loader.audio("b", "/b.mp3");
-  attachLoadingScreen(scene, { doc, translate: identity, messageKey: "loading.game" });
+  const { loader, els } = attachWithTwoFiles();
 
   loader.start();
   assert.equal(isHidden(els), false);
@@ -39,18 +79,70 @@ test("loading screen follows real loader progress and hides on complete", () => 
   assert.equal(els["loading-screen"].attributes["aria-hidden"], "true");
 });
 
+test("visible text and the progress bar's accessible name use the same locale", () => {
+  const ko = { "loading.game": "전장을 준비하는 중...", "loading.label": "불러오는 중" };
+  const { els } = attachWithTwoFiles({ translate: (key) => ko[key] ?? key });
+  assert.equal(els["loading-message"].textContent, "전장을 준비하는 중...");
+  assert.equal(els["loading-bar"].attributes["aria-label"], "불러오는 중");
+});
+
+test("a stalled load shows a hint and a retry button but keeps loading", () => {
+  const { loader, els, timers, reloads } = attachWithTwoFiles();
+  loader.start();
+  timers.advance(STALL_MS - 1);
+  assert.equal(isHidden(els, "loading-hint"), true);
+
+  // 큰 파일의 바이트가 들어오는 중이면 멈춘 것으로 보지 않는다.
+  loader.emit("fileprogress");
+  timers.advance(STALL_MS - 1);
+  assert.equal(isHidden(els, "loading-hint"), true);
+
+  timers.advance(1);
+  assert.equal(isHidden(els, "loading-hint"), false);
+  assert.equal(els["loading-hint"].textContent, "loading.slow");
+  assert.equal(isHidden(els, "loading-retry"), false);
+  els["loading-retry"].click();
+  assert.equal(reloads(), 1);
+
+  loader.finish();
+  assert.equal(isHidden(els), true);
+});
+
+test("a failed required file keeps the screen up with a retry and pauses the scene", () => {
+  const { scene, loader, els } = attachWithTwoFiles({ isOptionalFile: (f) => f.key.startsWith("bgm_") });
+  loader.start();
+  loader.emit("loaderror", { key: "a", type: "audio" });
+  loader.finish({ failKeys: ["a"] });
+
+  assert.equal(isHidden(els), false);
+  assert.equal(els["loading-hint"].textContent, "loading.failed");
+  assert.equal(isHidden(els, "loading-retry"), false);
+  scene.events.emit("create");
+  assert.equal(scene.scene.paused, true);
+});
+
+test("a failed optional file (BGM) does not block the game", () => {
+  const { scene, loader, els } = attachWithTwoFiles({ isOptionalFile: (f) => f.key.startsWith("bgm_") });
+  loader.start();
+  loader.emit("loaderror", { key: "bgm_x", type: "audio" });
+  loader.finish({ failKeys: ["bgm_x"] });
+
+  assert.equal(isHidden(els), true);
+  scene.events.emit("create");
+  assert.equal(scene.scene.paused, false);
+});
+
 test("later background loads do not bring the loading screen back", () => {
-  const { scene, loader } = createFakeScene();
-  const { doc, els } = createFakeLoadingDocument();
-  loader.audio("a", "/a.mp3");
-  attachLoadingScreen(scene, { doc, translate: identity });
+  const { loader, els, timers } = attachWithTwoFiles();
   loader.start();
   loader.finish();
 
   loader.audio("bgm", "/bgm.mp3");
   loader.start();
   loader.emit("progress", 0.3);
+  timers.advance(STALL_MS * 2);
   assert.equal(isHidden(els), true);
+  assert.equal(isHidden(els, "loading-hint"), true);
   assert.equal(loader.listenerCount("progress"), 0);
 });
 
@@ -61,7 +153,7 @@ test("loading screen is hidden right away when nothing needs loading", () => {
   assert.equal(isHidden(els), true);
 });
 
-test("game preload queues phase 1 BGM only and defers phase 2/3 until create", () => {
+test("game preload queues phase 1 BGM only and fetches phase 2/3 after create", async () => {
   const { scene, loader } = createFakeScene();
   preloadGame(scene);
   const queued = loader.queuedKeys();
@@ -77,18 +169,20 @@ test("game preload queues phase 1 BGM only and defers phase 2/3 until create", (
 
   loader.start();
   loader.finish();
-  assert.deepEqual(loader.queuedKeys(), []);
+  assert.equal(net.requests.length, 0);
 
   scene.events.emit("create");
-  assert.deepEqual(loader.queuedKeys(), [DEFERRED_GAME_BGM[0].key]);
+  await flush();
+  assert.deepEqual(net.requests.map((r) => r.url), ["assets/audio/game_bgm_phase2.mp3"]);
 });
 
-test("menu preload defers the menu BGM until create", () => {
+test("menu preload fetches the menu BGM after create instead of blocking on it", async () => {
   const { scene, loader } = createFakeScene();
   preloadMenu(scene);
   assert.ok(!loader.queuedKeys().includes("bgm_menu"));
   loader.start();
   loader.finish();
   scene.events.emit("create");
-  assert.deepEqual(loader.queuedKeys(), ["bgm_menu"]);
+  await flush();
+  assert.equal(net.callsFor("mainmenu_bgm.mp3"), 1);
 });

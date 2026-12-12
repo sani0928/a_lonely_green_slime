@@ -42,8 +42,19 @@ function createEmitter() {
   };
 }
 
-export function createFakeScene({ loaded = [] } = {}) {
-  const cacheKeys = new Set(loaded);
+/** 씬 여러 개(재시작 전후 등)가 같은 오디오 캐시를 쓰도록 공유할 수 있다. */
+export function createAudioCache(loaded = []) {
+  const keys = new Set(loaded);
+  return {
+    keys,
+    exists: (key) => keys.has(key),
+    add: (key) => keys.add(key),
+  };
+}
+
+export function createFakeScene({ loaded = [], audioCache = createAudioCache(loaded) } = {}) {
+  const cacheKeys = audioCache.keys;
+  let active = true;
   const sounds = [];
 
   const loader = Object.assign(createEmitter(), {
@@ -85,7 +96,14 @@ export function createFakeScene({ loaded = [] } = {}) {
   const scene = {
     load: loader,
     events: createEmitter(),
-    cache: { audio: { exists: (key) => cacheKeys.has(key) } },
+    cache: { audio: audioCache },
+    sys: { isActive: () => active },
+    scene: {
+      paused: false,
+      pause() {
+        this.paused = true;
+      },
+    },
     add: {
       graphics: () => ({
         fillStyle() {},
@@ -125,7 +143,10 @@ export function createFakeScene({ loaded = [] } = {}) {
   };
 
   const playing = () => sounds.filter((s) => s.isPlaying).map((s) => s.key);
-  return { scene, loader, sounds, playing };
+  const setActive = (value) => {
+    active = value;
+  };
+  return { scene, loader, sounds, playing, setActive };
 }
 
 class FakeElement {
@@ -145,13 +166,97 @@ class FakeElement {
   setAttribute(name, value) {
     this.attributes[name] = String(value);
   }
+
+  addEventListener(type, fn) {
+    this.listeners = this.listeners || {};
+    (this.listeners[type] = this.listeners[type] || []).push(fn);
+  }
+
+  click() {
+    for (const fn of (this.listeners && this.listeners.click) || []) fn();
+  }
 }
 
 export function createFakeLoadingDocument() {
-  const ids = ["loading-screen", "loading-bar", "loading-bar-fill", "loading-message", "loading-percent"];
+  const ids = [
+    "loading-screen",
+    "loading-bar",
+    "loading-bar-fill",
+    "loading-message",
+    "loading-percent",
+    "loading-hint",
+    "loading-retry",
+  ];
   const els = Object.fromEntries(ids.map((id) => [id, new FakeElement(id)]));
   return {
     els,
     doc: { getElementById: (id) => els[id] || null },
   };
+}
+
+/** 직접 시간을 진행시키는 타이머. */
+export function createManualTimers() {
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    setTimeout(fn, ms) {
+      const id = nextId++;
+      timers.set(id, { fn, at: now + ms });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+    advance(ms) {
+      now += ms;
+      for (const [id, timer] of [...timers]) {
+        if (timer.at <= now && timers.has(id)) {
+          timers.delete(id);
+          timer.fn();
+        }
+      }
+    },
+  };
+}
+
+/**
+ * 응답 시점을 테스트가 정하는 fetch. respond(url)로 끝내고, fail(url)로 실패시킨다.
+ * 끝내지 않은 요청은 abort 신호가 오면 AbortError로 끝난다(멈춘 다운로드).
+ */
+export function createControlledFetch() {
+  const requests = [];
+  const fetch = (url, init = {}) =>
+    new Promise((resolve, reject) => {
+      const request = { url, resolve, reject, aborted: false };
+      requests.push(request);
+      init.signal?.addEventListener?.("abort", () => {
+        request.aborted = true;
+        request.done = true;
+        reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+      });
+    });
+  const pendingFor = (url) => requests.find((r) => r.url.endsWith(url) && !r.done);
+  return {
+    fetch,
+    requests,
+    callsFor: (url) => requests.filter((r) => r.url.endsWith(url)).length,
+    respond(url) {
+      const request = pendingFor(url);
+      if (!request) throw new Error(`no pending request for ${url}`);
+      request.done = true;
+      request.resolve({ ok: true, status: 200, arrayBuffer: async () => new ArrayBuffer(8) });
+    },
+    fail(url, status = 500) {
+      const request = pendingFor(url);
+      if (!request) throw new Error(`no pending request for ${url}`);
+      request.done = true;
+      request.resolve({ ok: false, status, arrayBuffer: async () => new ArrayBuffer(0) });
+    },
+  };
+}
+
+/** 대기 중인 Promise 콜백을 모두 돌린다. */
+export async function flush() {
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
 }

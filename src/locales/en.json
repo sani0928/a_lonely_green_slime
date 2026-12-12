@@ -246,6 +246,10 @@
   "loading": {
     "default": "Loading...",
     "menu": "Waking up the slime...",
-    "game": "Preparing the arena..."
+    "game": "Preparing the arena...",
+    "label": "Loading",
+    "slow": "This is taking longer than usual. Check your connection, or try again.",
+    "failed": "Some game files failed to load.",
+    "retry": "Try again"
   }
 }

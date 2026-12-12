@@ -3,6 +3,43 @@ import { getSettings, setSetting, t } from "../i18n.js";
 const BGM_SETTING_KEY = "bgm_enabled";
 const DEFAULT_BGM_VOLUME = 0.25;
 const DEFERRED_FADE_IN_MS = 600;
+/** 이 시간 동안 데이터가 한 바이트도 오지 않으면 지연 BGM 요청을 끊는다(다음 요청 때 다시 시도). */
+const DEFAULT_IDLE_TIMEOUT_MS = 20000;
+
+/** 지연 로드 BGM의 key → url. loadDeferredBgm이 등록한다. */
+const bgmSources = new Map();
+/** key → Promise<boolean>. 씬과 판(run)에 상관없이 같은 키의 요청·디코딩을 한 번만 한다. */
+const inflightLoads = new Map();
+
+function decodeWithContext(scene, data) {
+  const context = scene?.sound?.context;
+  if (!context || typeof context.decodeAudioData !== "function") {
+    return Promise.reject(new Error("Web Audio is not available"));
+  }
+  return new Promise((resolve, reject) => {
+    // 콜백형과 Promise형을 모두 지원한다(두 번째 resolve는 무시된다).
+    const result = context.decodeAudioData(data, resolve, reject);
+    if (result && typeof result.then === "function") result.then(resolve, reject);
+  });
+}
+
+const defaultLoadingDeps = {
+  fetch: (...args) => globalThis.fetch(...args),
+  decode: decodeWithContext,
+  idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
+  setTimeout: (...args) => globalThis.setTimeout(...args),
+  clearTimeout: (...args) => globalThis.clearTimeout(...args),
+};
+let loadingDeps = { ...defaultLoadingDeps };
+
+/** 테스트용: fetch/decode/타이머를 바꾼다. 인자 없이 부르면 기본값으로 되돌리고 등록·진행 기록도 비운다. */
+export function configureBgmLoading(overrides) {
+  loadingDeps = overrides ? { ...loadingDeps, ...overrides } : { ...defaultLoadingDeps };
+  if (!overrides) {
+    bgmSources.clear();
+    inflightLoads.clear();
+  }
+}
 
 function ensureBgmState(scene) {
   if (!scene._bgm) {
@@ -12,9 +49,19 @@ function ensureBgmState(scene) {
       sounds: {},
       crossfadeTween: null,
       fadeOutTween: null,
+      // BGM 명령(play/switch/stop)마다 올라간다. 지연 로드가 끝났을 때 그 사이 다른 명령이
+      // 있었으면(게임오버, 재시작, 다음 페이즈) 재생하지 않는다.
+      generation: 0,
+      pending: null,
     };
   }
   return scene._bgm;
+}
+
+function nextGeneration(bgm) {
+  bgm.generation += 1;
+  bgm.pending = null;
+  return bgm.generation;
 }
 
 function stopTween(tween) {
@@ -83,6 +130,7 @@ export function initSceneBgm(scene, key, options = {}) {
 
 export function stopSceneBgm(scene, fadeMs = 0) {
   const bgm = ensureBgmState(scene);
+  nextGeneration(bgm);
   stopTween(bgm.crossfadeTween);
   stopTween(bgm.fadeOutTween);
   bgm.crossfadeTween = null;
@@ -119,12 +167,14 @@ export function stopSceneBgm(scene, fadeMs = 0) {
 export function playSceneBgm(scene, key) {
   if (!scene?.sound || !key) return null;
   const bgm = ensureBgmState(scene);
+  nextGeneration(bgm);
   bgm.currentKey = key;
 
   const target = initSceneBgm(scene, key);
   if (!target) {
-    // 아직 로드 전: 이전 곡은 멈추고, 로드가 끝나면 onBgmLoaded가 이어서 재생한다.
+    // 아직 로드 전: 이전 곡은 멈추고, 로드가 끝나면 이어서 재생한다.
     stopSceneBgm(scene, 0);
+    requestPendingBgm(scene, key);
     return null;
   }
 
@@ -162,6 +212,7 @@ export function switchSceneBgm(scene, nextKey, fadeMs = 800) {
   if (bgm.currentKey === nextKey) {
     return playSceneBgm(scene, nextKey);
   }
+  nextGeneration(bgm);
   bgm.currentKey = nextKey;
 
   if (!getBgmEnabled()) {
@@ -170,8 +221,9 @@ export function switchSceneBgm(scene, nextKey, fadeMs = 800) {
 
   const nextSound = initSceneBgm(scene, nextKey);
   if (!nextSound) {
-    // 다음 페이즈 BGM이 아직 로드 중이면 음악 없이 진행한다.
+    // 다음 페이즈 BGM이 아직 로드 중이면 음악 없이 진행하다 로드되면 재생한다.
     stopSceneBgm(scene, fadeMs);
+    requestPendingBgm(scene, nextKey);
     return null;
   }
 
@@ -234,20 +286,30 @@ export function applyBgmEnabled(scene, enabled) {
   playSceneBgm(scene, bgm.currentKey);
 }
 
-/**
- * 지연 로드된 BGM이 캐시에 들어왔을 때 호출. 그 사이 해당 곡이 현재 곡으로 지정돼 있으면
- * 페이드인으로 재생을 시작한다.
- */
-export function onBgmLoaded(scene, key, fadeMs = DEFERRED_FADE_IN_MS) {
-  if (!scene?.sound || !key) return null;
-  const bgm = ensureBgmState(scene);
-  if (bgm.currentKey !== key || !getBgmEnabled()) return null;
-  const sound = initSceneBgm(scene, key);
-  if (!sound || (bgm.currentSound === sound && sound.isPlaying)) return null;
 
+/**
+ * 지금 재생하려는 곡이 아직 없을 때: 로드를 요청하고, 끝났을 때 그 사이 다른 BGM 명령이
+ * 없었을 때만(같은 판·같은 페이즈) 페이드인으로 재생한다.
+ */
+function requestPendingBgm(scene, key) {
+  if (!getBgmEnabled()) return;
+  const bgm = ensureBgmState(scene);
+  const pending = { key, generation: bgm.generation };
+  bgm.pending = pending;
+  ensureBgmLoaded(scene, key).then((loaded) => {
+    if (!loaded || bgm.pending !== pending || bgm.generation !== pending.generation) return;
+    if (bgm.currentKey !== key || !getBgmEnabled()) return;
+    if (scene.sys && typeof scene.sys.isActive === "function" && !scene.sys.isActive()) return;
+    bgm.pending = null;
+    fadeInBgm(scene, key);
+  });
+}
+
+function fadeInBgm(scene, key, fadeMs = DEFERRED_FADE_IN_MS) {
   const played = playSceneBgm(scene, key);
   if (!played || !fadeMs || fadeMs <= 0 || !scene.tweens) return played;
 
+  const bgm = ensureBgmState(scene);
   const targetVol = getBgmVolume();
   if (played.setVolume) played.setVolume(0);
   bgm.crossfadeTween = scene.tweens.addCounter({
@@ -266,40 +328,114 @@ export function onBgmLoaded(scene, key, fadeMs = DEFERRED_FADE_IN_MS) {
   return played;
 }
 
+function resolveBgmUrl(scene, url) {
+  if (/^(?:blob:|data:|https?:\/\/|\/)/.test(url)) return url;
+  // Phaser 로더와 같은 규칙: main.js의 loader.baseURL("/")을 앞에 붙인다.
+  return `${scene?.load?.baseURL || ""}${url}`;
+}
+
+/** 받는 동안 idleTimeoutMs 넘게 데이터가 오지 않으면 요청을 끊고 실패로 끝낸다. */
+function fetchArrayBuffer(url) {
+  const deps = loadingDeps;
+  return new Promise((resolve, reject) => {
+    const controller = typeof AbortController === "function" ? new AbortController() : null;
+    let timer = null;
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      deps.clearTimeout(timer);
+      fn(value);
+    };
+    const arm = () => {
+      deps.clearTimeout(timer);
+      timer = deps.setTimeout(() => {
+        if (controller) controller.abort();
+        finish(reject, new Error(`BGM download stalled: ${url}`));
+      }, deps.idleTimeoutMs);
+    };
+
+    arm();
+    (async () => {
+      const response = await deps.fetch(url, controller ? { signal: controller.signal } : {});
+      if (!response.ok) throw new Error(`BGM download failed (${response.status}): ${url}`);
+      const reader = response.body && response.body.getReader ? response.body.getReader() : null;
+      if (!reader) return response.arrayBuffer();
+
+      const chunks = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (settled) return null;
+        if (done) break;
+        chunks.push(value);
+        total += value.byteLength;
+        arm();
+      }
+      const out = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return out.buffer;
+    })().then(
+      (data) => finish(resolve, data),
+      (err) => finish(reject, err)
+    );
+  });
+}
+
 /**
- * 플레이 중 백그라운드로 BGM을 하나씩 순서대로 로드한다. 게임 진행은 막지 않으며,
- * 로드에 실패한 곡은 건너뛴다(그 곡 구간은 음악 없이 진행).
+ * key의 BGM이 오디오 캐시에 들어오면 true, 실패·멈춤·출처 미등록이면 false로 끝난다.
+ * 이미 캐시에 있으면 바로 true. 같은 key의 요청이 진행 중이면 그 요청을 함께 기다린다.
+ */
+export function ensureBgmLoaded(scene, key) {
+  if (isBgmLoaded(scene, key)) return Promise.resolve(true);
+  if (inflightLoads.has(key)) return inflightLoads.get(key);
+  const url = bgmSources.get(key);
+  if (!url) return Promise.resolve(false);
+
+  const cache = scene.cache.audio;
+  const deps = loadingDeps;
+  const load = fetchArrayBuffer(resolveBgmUrl(scene, url))
+    .then((data) => deps.decode(scene, data))
+    .then((audioBuffer) => {
+      if (!cache.exists(key)) cache.add(key, audioBuffer);
+      return true;
+    })
+    .catch((err) => {
+      console.warn(`[bgm] ${key} not loaded; continuing without it`, err);
+      return false;
+    })
+    .finally(() => {
+      inflightLoads.delete(key);
+    });
+  inflightLoads.set(key, load);
+  return load;
+}
+
+/** 재생 시점에 캐시에 없으면 다시 받을 수 있도록 BGM의 key → url을 등록한다. */
+export function registerBgmSources(entries) {
+  if (!Array.isArray(entries)) return;
+  for (const entry of entries) {
+    if (entry && entry.key && entry.url) bgmSources.set(entry.key, entry.url);
+  }
+}
+
+/**
+ * 플레이 중 백그라운드로 BGM을 순서대로 미리 받는다. 게임 진행은 막지 않는다.
+ * 한 곡이 실패하거나 멈추면(idle 타임아웃) 건너뛰고 다음 곡을 받는다. 페이즈 진입 때
+ * 필요한 곡은 이 순서와 별개로 바로 요청되고, 같은 key면 진행 중인 요청을 공유한다.
  * @param {Phaser.Scene} scene
  * @param {{ key: string, url: string }[]} entries
+ * @returns {Promise<void>}
  */
-export function loadDeferredBgm(scene, entries) {
-  const loader = scene?.load;
-  if (!loader || !Array.isArray(entries)) return;
-  const all = entries.filter((entry) => entry && entry.key && entry.url);
-  const queue = all.slice();
-  // complete 이벤트가 어느 배치의 것이든 캐시에 들어온 곡은 모두 알린다(중복 호출은 무해).
-  const notifyLoaded = () => {
-    for (const entry of all) {
-      if (isBgmLoaded(scene, entry.key)) onBgmLoaded(scene, entry.key);
-    }
-  };
-
-  const next = () => {
-    const entry = queue.shift();
-    if (!entry) return;
-    if (isBgmLoaded(scene, entry.key)) {
-      onBgmLoaded(scene, entry.key);
-      next();
-      return;
-    }
-    // 씬이 종료되면 로더가 리스너를 모두 지우므로 체인도 함께 끊긴다.
-    loader.once("complete", () => {
-      notifyLoaded();
-      next();
-    });
-    loader.audio(entry.key, entry.url);
-    loader.start();
-  };
-
-  next();
+export async function loadDeferredBgm(scene, entries) {
+  if (!scene?.cache?.audio || !Array.isArray(entries)) return;
+  const list = entries.filter((entry) => entry && entry.key && entry.url);
+  registerBgmSources(list);
+  for (const entry of list) {
+    await ensureBgmLoaded(scene, entry.key);
+  }
 }

@@ -111,6 +111,18 @@ canvas {
   margin-left: 6px;
   color: #ffd54f;
 }
+.loading-hint {
+  max-width: 320px;
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: #ffd54f;
+  text-align: center;
+}
+.loading-hint.is-hidden,
+.loading-retry.is-hidden {
+  display: none;
+}
 @media (prefers-reduced-motion: reduce) {
   .loading-slime {
     animation: none;
