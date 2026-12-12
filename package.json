@@ -1,12 +1,13 @@
 {
   "name": "a-lonely-green-slime",
-  "version": "0.9.5",
+  "version": "0.9.6",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "node scripts/dev-stack.mjs",
     "dev:web": "vite",
     "build": "vite build",
+    "test:assets": "npm run build && node scripts/check-built-assets.mjs",
     "preview": "vite preview"
   },
   "devDependencies": {
