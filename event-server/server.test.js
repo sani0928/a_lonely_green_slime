@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { gzipSync } from "node:zlib";
 import { createClient } from "redis";
 import WebSocket from "ws";
 import { EventGameCore } from "./game-core.js";
@@ -14,19 +15,19 @@ import { EventGameCore } from "./game-core.js";
 const redisUrl = process.env.EVENT_TEST_REDIS_URL;
 const runProcess = promisify(execFile);
 
-async function waitFor(check) {
-  const deadline = Date.now() + 6000;
+async function waitFor(check, timeout = 6000, diagnostics = () => "") {
+  const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
     const result = await check();
     if (result) return result;
     await delay(25);
   }
-  assert.fail("Timed out waiting for the event server");
+  assert.fail(`Timed out waiting for the event server. ${diagnostics()}`);
 }
 
 test("startup saves abandoned runs and restores the input sequence for returning sockets", {
   skip: redisUrl ? false : "Set EVENT_TEST_REDIS_URL to a test Redis database",
-  timeout: 15_000,
+  timeout: 25_000,
 }, async (t) => {
   const redis = createClient({ url: redisUrl });
   await redis.connect();
@@ -34,10 +35,13 @@ test("startup saves abandoned runs and restores the input sequence for returning
   const abandoned = createId();
   const returning = createId();
   const reservation = createId();
+  const legacy = createId();
+  const unknown = randomUUID();
+  const corrupt = randomUUID();
   const replayed = randomUUID();
   const ticket = createId();
   t.after(async () => {
-    for (const id of [abandoned, returning, reservation, replayed]) {
+    for (const id of [abandoned, returning, reservation, replayed, legacy, unknown, corrupt]) {
       await redis.del(["event:run:" + id, "event:finalize:saved:" + id]);
       await redis.hDel("event:finalize:pending", id);
       await redis.hDel("event:finalize:failed", id);
@@ -51,12 +55,21 @@ test("startup saves abandoned runs and restores the input sequence for returning
   core.score = 720;
   core.elapsed = 150;
   const checkpoint = {
-    seed: core.seed, state: core.snapshot(), startedAt: now - 150_000, savedAt: now,
+    seed: core.seed, stateGzip: gzipSync(core.serializeCheckpoint()).toString("base64"),
+    startedAt: now - 150_000, savedAt: now,
     lastInputSequence: 41, pauseUsed: true,
   };
   await redis.set("event:run:" + abandoned, JSON.stringify({ ...checkpoint, reconnectUntil: now + 1500 }));
   await redis.set("event:run:" + returning, JSON.stringify({ ...checkpoint, savedAt: now - 45_000, reconnectUntil: 0 }));
   await redis.set("event:run:" + reservation, JSON.stringify({ seed: core.seed, startedAt: now }));
+  await redis.set("event:run:" + legacy, JSON.stringify({
+    seed: core.seed, state: { ...core.snapshot(), enemies: [{}] }, startedAt: now - 150_000,
+  }));
+  const unknownState = JSON.stringify({ ...JSON.parse(core.serializeCheckpoint()), version: 999 });
+  const unknownCheckpoint = JSON.stringify({ ...checkpoint, stateGzip: gzipSync(unknownState).toString("base64") });
+  const corruptCheckpoint = JSON.stringify({ ...checkpoint, stateGzip: "not-gzip" });
+  await redis.set("event:run:" + unknown, unknownCheckpoint, { EX: 3900 });
+  await redis.set("event:run:" + corrupt, corruptCheckpoint, { EX: 3900 });
   await redis.set("event:ticket:" + ticket, JSON.stringify({ run_id: returning, seed: core.seed, resume: true }));
 
   const finalized = new Map();
@@ -96,7 +109,7 @@ test("startup saves abandoned runs and restores the input sequence for returning
   const port = await waitFor(() => {
     if (child.exitCode !== null) assert.fail(log);
     return /listening on (\d+)/.exec(log)?.[1];
-  });
+  }, 10_000, () => log);
   const recovered = await waitFor(async () => {
     const raw = await redis.get("event:run:" + returning);
     const saved = raw && JSON.parse(raw);
@@ -130,6 +143,22 @@ test("startup saves abandoned runs and restores the input sequence for returning
   assert.equal(await redis.get("event:run:" + abandoned), null);
   assert.ok(await redis.get("event:run:" + reservation));
   assert.equal(finalized.has(reservation), false);
+  assert.equal(finalized.get(legacy).score, 720);
+  await waitFor(() => redis.get("event:finalize:saved:" + legacy));
+  assert.match(log, /Unsupported event checkpoint version: 999/);
+  for (const [id, original] of [[unknown, unknownCheckpoint], [corrupt, corruptCheckpoint]]) {
+    const archived = JSON.parse(await redis.hGet("event:finalize:failed", id));
+    assert.equal(archived.kind, "checkpoint");
+    assert.equal(archived.checkpoint, original);
+    assert.ok(archived.reason);
+    assert.equal(await redis.get("event:run:" + id), null);
+    assert.equal(finalized.has(id), false);
+    await assert.rejects(
+      runProcess(process.execPath, [fileURLToPath(new URL("./replay-result.js", import.meta.url)), id], { env }),
+      /does not contain a verified result payload/,
+    );
+    assert.deepEqual(JSON.parse(await redis.hGet("event:finalize:failed", id)), archived);
+  }
 
   const body = JSON.stringify({ run_id: replayed, ...core.result() });
   const failed = JSON.stringify({ body, reason: "Finalize retry limit reached" });

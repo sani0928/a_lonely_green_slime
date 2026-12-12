@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import http from "node:http";
+import { promisify } from "node:util";
+import { gzip, gunzip } from "node:zlib";
 import { createClient } from "redis";
 import { WebSocketServer } from "ws";
 import { EventGameCore } from "./game-core.js";
@@ -30,6 +32,8 @@ const stateSaveMs = 1000;
 const reconnectMs = 30_000;
 const maxPlayMs = 60 * 60 * 1000;
 const allowedOrigin = process.env.EVENT_ALLOWED_ORIGIN || "";
+const compress = promisify(gzip);
+const decompress = promisify(gunzip);
 
 if (!redisUrl || !finalizeUrl || !internalSecret) throw new Error("EVENT_REDIS_URL, EVENT_FINALIZE_URL, and EVENT_INTERNAL_SECRET are required.");
 
@@ -72,27 +76,30 @@ async function consumeTicket(ticket) {
 }
 
 async function persistGame(game) {
-  await redis.set(runKey(game.runId), JSON.stringify({
+  const revision = ++game.checkpointRevision;
+  const checkpoint = {
     seed: game.core.seed,
-    state: game.core.snapshot(),
     pauseUsed: game.pauseUsed,
     reconnectUntil: game.reconnectUntil,
     startedAt: game.startedAt,
     lastInputSequence: game.lastInputSequence,
     savedAt: Date.now(),
-  }), { EX: 3_900 });
+    stateGzip: (await compress(game.core.serializeCheckpoint(), { level: 1 })).toString("base64"),
+  };
+  if (game.finalizing || game.checkpointRevision !== revision) return;
+  await redis.set(runKey(game.runId), JSON.stringify(checkpoint), { EX: 3_900 });
 }
 
 function saveCheckpoint(game) {
   persistGame(game).catch((error) => console.error(`Could not checkpoint event run ${game.runId}:`, error.message));
 }
 
-function finishGame(game) {
+function finishGame(game, result) {
   if (game.finalizing) return;
   game.finalizing = true;
   clearInterval(game.timer);
   clearTimeout(game.reconnectTimer);
-  results.enqueue({ run_id: game.runId, ...game.core.result(), pause_used: game.pauseUsed });
+  results.enqueue({ run_id: game.runId, ...(result ?? game.core.result()), pause_used: game.pauseUsed });
 }
 
 function disconnectGame(game) {
@@ -134,13 +141,38 @@ async function restoreGame(ticket, recovering = false) {
   if (receipt) return { finalMessage: receipt };
   const saved = await redis.get(runKey(runId));
   if (!saved && (ticket.resume || (ticket.started_at_ms && Date.now() >= ticket.started_at_ms + maxPlayMs))) return null;
-  const restored = saved ? JSON.parse(saved) : null;
-  if (restored?.stateGzip) {
-    console.error(`Cannot restore compressed checkpoint for ${runId} with this server version`);
-    return null;
+  let restored;
+  let core;
+  try {
+    restored = saved === null ? null : JSON.parse(saved);
+    if (saved !== null && (!restored || typeof restored !== "object" || Array.isArray(restored))) {
+      throw new Error("Invalid event checkpoint envelope");
+    }
+    const compressed = restored && Object.hasOwn(restored, "stateGzip");
+    if (!compressed && restored && Object.hasOwn(restored, "state")) {
+      if (!restored.state || restored.state.version !== undefined ||
+          !Number.isFinite(restored.state.score) || !Number.isFinite(restored.state.elapsed)) {
+        throw new Error("Invalid legacy event snapshot");
+      }
+      const game = { runId, sockets: new Set(), pauseUsed: Boolean(restored.pauseUsed) };
+      games.set(runId, game);
+      console.warn(`Finalizing legacy event run ${runId} from its last snapshot`);
+      finishGame(game, EventGameCore.resultFromSnapshot(restored.state));
+      return game;
+    }
+    if (!compressed && restored && Object.hasOwn(restored, "savedAt")) throw new Error("Missing event checkpoint state");
+    if (recovering && !compressed) return null;
+    const state = compressed
+      ? JSON.parse(await decompress(Buffer.from(restored.stateGzip, "base64")))
+      : null;
+    if (compressed && !state) throw new Error("Missing event checkpoint state");
+    core = new EventGameCore(restored?.seed || ticket.seed, state);
+  } catch (error) {
+    if (saved === null) throw error;
+    console.error(`Could not restore event run ${runId}: ${error.message}`);
+    const archived = await results.archiveCheckpoint(runId, saved, error.message);
+    return archived ? { finalMessage: { type: "save_failed" } } : null;
   }
-  if (recovering && !restored?.state) return null;
-  const core = new EventGameCore(restored?.seed || ticket.seed, restored?.state || null);
   const game = {
     runId,
     core,
@@ -152,6 +184,7 @@ async function restoreGame(ticket, recovering = false) {
     paused: true,
     lastSavedAt: Date.now(),
     lastSnapshotAt: 0,
+    checkpointRevision: 0,
   };
   if (!restored) await persistGame(game);
   games.set(runId, game);
@@ -258,6 +291,7 @@ wss.on("connection", (socket, request) => {
         return;
       }
       clearTimeout(game.reconnectTimer);
+      game.core.setInput({});
       game.paused = false;
       if (game.reconnectUntil) {
         game.reconnectUntil = 0;

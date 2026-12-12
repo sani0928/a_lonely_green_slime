@@ -39,6 +39,14 @@ The event server saves the finalize request body to Redis before signing and pos
 
 Failed entries have no automatic expiry. Review the hash during weekly event operations. Keep unresolved records. For records closed without a successful replay, archive the original entry in restricted incident storage under the team's retention policy before removing the Redis field. Pending records also have no automatic expiry while they await recovery.
 
+An unsupported or corrupt checkpoint is moved to the same failed hash as a `checkpoint` record with its original Redis value and the error reason. `replay-result.js` requires an existing result body. For a checkpoint, keep the original and inspect a copy with tooling that supports its version. If a verified result cannot be recovered, invalidate the `ACTIVE` run in Django Admin as described above.
+
+## Checkpoint Deployment and Rollback
+
+The checkpoint server writes version 1 state as compressed `stateGzip` in `event:run:*` keys. Older images may treat a compressed checkpoint as a fresh admission and overwrite the saved state with a zero-score game. The guarded pre-compression release rejects compressed checkpoints, but cannot resume them and their usual Redis TTL still applies.
+
+Before rolling back to an image without version 1 support, use a maintenance window. Stop new entries, let active runs finish on the checkpoint server, and confirm no active compressed checkpoints remain. Preserve a restricted Redis backup of any unresolved checkpoints and result queues before downgrading. If runs cannot be drained, keep a version 1 compatible server to recover them before the rollback.
+
 ## Prize Administration
 
 Use Django Admin to review `Event runs`. Hold or invalidate suspicious records before sending prizes; the two prize candidates are recalculated from valid server-confirmed records.

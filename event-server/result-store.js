@@ -139,6 +139,16 @@ export function createResultStore(redis, {
     enqueue(result) {
       enqueueJob(result.run_id, { body: JSON.stringify(result), queuedAt: Date.now(), attempts: 0 });
     },
+    async archiveCheckpoint(runId, checkpoint, reason) {
+      const record = JSON.stringify({ kind: "checkpoint", checkpoint, reason, failedAt: Date.now() });
+      // Keep the original if another process has replaced it since this read.
+      return redis.eval(`
+        if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+        if redis.call('HSETNX', KEYS[2], ARGV[2], ARGV[3]) == 0 then return 0 end
+        redis.call('DEL', KEYS[1])
+        return 1
+      `, { keys: [runKey(runId), failedKey], arguments: [checkpoint, runId, record] });
+    },
     status: (runId) => jobs.get(runId)?.status,
     async receipt(runId) {
       const raw = await redis.get(receiptKey(runId));
