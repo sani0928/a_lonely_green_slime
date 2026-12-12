@@ -41,6 +41,9 @@ for (const route of ["/", "/ko/"]) {
     ),
   );
   assert.equal(assets.size, 29, `${route} must reference all game and menu assets`);
+  for (const asset of assets) {
+    if (asset.includes("/audio/")) assert.match(asset, /\.mp3$/, `${asset} must use the shared MP3 audio format`);
+  }
 
   gameConfig = undefined;
   onLoad = undefined;
