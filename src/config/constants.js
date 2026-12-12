@@ -1,5 +1,5 @@
 ﻿// Game version shown in UI.
-export const GAME_VERSION = "0.9.5";
+export const GAME_VERSION = "0.9.6";
 
 // Dev mode flag.
 // Enables debug overlays/hotkeys only and must not alter gameplay balance.
