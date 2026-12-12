@@ -8,7 +8,7 @@ import {
   getEntityIndexForPlayer,
   getFrameIndex,
 } from "../render/entitySprites.js";
-import { movementVector } from "../../event-server/shared/core/movement.js";
+import { movementVector } from "../core/movement.js";
 
 export function handleMovement(scene) {
   const { cursors, wasd, playerSpeed, player } = scene;

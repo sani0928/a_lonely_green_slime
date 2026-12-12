@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createSeededRandom } from "./shared/core/random.js";
-import { moveWithinBounds } from "./shared/core/movement.js";
-import { damagePlayer } from "./shared/core/collisionRules.js";
-import { nearestTarget } from "./shared/core/cellRules.js";
-import { applyUpgradeChoice } from "./shared/core/upgradeRules.js";
-import { createCombatState } from "./shared/core/combatState.js";
-import { equipBadge, scoreWithBadges } from "./shared/core/badgeRules.js";
+import { createSeededRandom } from "../src/core/random.js";
+import { moveWithinBounds } from "../src/core/movement.js";
+import { damagePlayer } from "../src/core/collisionRules.js";
+import { nearestTarget } from "../src/core/cellRules.js";
+import { applyUpgradeChoice } from "../src/core/upgradeRules.js";
+import { createCombatState } from "../src/core/combatState.js";
+import { equipBadge, scoreWithBadges } from "../src/core/badgeRules.js";
 
 test("shared random stream is reproducible", () => {
   const first = createSeededRandom("same-seed");

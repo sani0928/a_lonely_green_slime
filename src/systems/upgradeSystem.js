@@ -32,7 +32,7 @@ import {
 import { showScoreGain } from "./hudSystem.js";
 import { BADGES } from "../badges/badgeDefinitions.js";
 import { t } from "../i18n.js";
-import { randomFrom, randomInt } from "../../event-server/shared/core/random.js";
+import { randomFrom, randomInt } from "../core/random.js";
 
 /** Skip reward score when skipping a badge draw result, by rarity. */
 const SKIP_SCORE_BY_RARITY = { normal: 500, epic: 1000, unique: 3000 };

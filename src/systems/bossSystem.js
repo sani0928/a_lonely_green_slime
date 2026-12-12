@@ -32,8 +32,8 @@ import { hasBadge, modifyKillScore } from "./badgeSystem.js";
 import { returnBulletToCell } from "./cellSystem.js";
 import { applyPlayerDamage } from "./playerSystem.js";
 import { spawnHealthPotion, spawnPachinkoTicket } from "./upgradeSystem.js";
-import { randomFrom, randomInt } from "../../event-server/shared/core/random.js";
-import { bossHpAt, bossRewardAt, bossScalingStep } from "../../event-server/shared/core/bossRules.js";
+import { randomFrom, randomInt } from "../core/random.js";
+import { bossHpAt, bossRewardAt, bossScalingStep } from "../core/bossRules.js";
 
 const BOSS_TYPES = [
   {

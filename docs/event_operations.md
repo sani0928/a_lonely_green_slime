@@ -11,7 +11,7 @@
 
 ## Railway Configuration
 
-Create a Redis service and a separate Node.js service with Root Directory `/event-server` and Railway Config File `/event-server/railway.toml`. The shared gameplay modules and constants are included under `event-server/shared/`. Set the following variables on Django:
+Create a Redis service and a separate event server service with Root Directory `/` and Railway Config File `/event-server/railway.toml`. Clear any custom Build Command and Start Command in the event server settings so it uses `event-server/Dockerfile`. The image includes the shared modules from `src/core/` and `src/config/constants.js`. Set the following variables on Django:
 
 - `GOOGLE_OAUTH_CLIENT_ID`
 - `GOOGLE_OAUTH_CLIENT_SECRET`

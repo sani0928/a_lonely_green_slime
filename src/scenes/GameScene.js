@@ -57,8 +57,8 @@ import {
   stopSceneBgm,
   switchSceneBgm,
 } from "../systems/bgmSystem.js";
-import { createSeededRandom } from "../../event-server/shared/core/random.js";
-import { createRunState } from "../../event-server/shared/core/runState.js";
+import { createSeededRandom } from "../core/random.js";
+import { createRunState } from "../core/runState.js";
 
 export default class GameScene extends Phaser.Scene {
   constructor(sceneKey = "MainScene") {

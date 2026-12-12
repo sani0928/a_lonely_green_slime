@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { EventGameCore } from "./game-core.js";
-import { createSeededRandom } from "./shared/core/random.js";
+import { createSeededRandom } from "../src/core/random.js";
 
 test("event core uses only server input to move the player", () => {
   const core = new EventGameCore("test-seed");

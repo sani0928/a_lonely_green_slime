@@ -5,7 +5,7 @@ import {
   CELL_MAX_COUNT,
   USE_PIXEL_SPRITES,
 } from "../config/constants.js";
-import { randomFrom } from "../../event-server/shared/core/random.js";
+import { randomFrom } from "../core/random.js";
 
 // 이론상 장착 가능한 최대 뱃지 슬롯 수 (실제 사용 슬롯 수는 scene.badgeSlotCount로 제한)
 const MAX_EQUIPPED = 8;

@@ -2,14 +2,14 @@
  * Framework-free event simulation. The browser only renders snapshots; this
  * module is the source of truth for time, movement, spawns, damage, and score.
  */
-import { createRunState } from "./shared/core/runState.js";
-import { createSeededRandom } from "./shared/core/random.js";
-import { difficultyProfileAt } from "./shared/core/difficulty.js";
-import { moveWithinBounds } from "./shared/core/movement.js";
-import { applyEnemyDamage, createEnemy, moveEnemies } from "./shared/core/enemyRules.js";
-import { damagePlayer, overlaps } from "./shared/core/collisionRules.js";
-import { advanceCellAngle, cellPosition, nearestTarget } from "./shared/core/cellRules.js";
-import { applyUpgradeChoice } from "./shared/core/upgradeRules.js";
+import { createRunState } from "../src/core/runState.js";
+import { createSeededRandom } from "../src/core/random.js";
+import { difficultyProfileAt } from "../src/core/difficulty.js";
+import { moveWithinBounds } from "../src/core/movement.js";
+import { applyEnemyDamage, createEnemy, moveEnemies } from "../src/core/enemyRules.js";
+import { damagePlayer, overlaps } from "../src/core/collisionRules.js";
+import { advanceCellAngle, cellPosition, nearestTarget } from "../src/core/cellRules.js";
+import { applyUpgradeChoice } from "../src/core/upgradeRules.js";
 const WORLD_SIZE = 3200;
 const MAX_SECONDS = 60 * 60;
 const CLEAR_SECONDS = 15 * 60;

@@ -1,5 +1,5 @@
 import { hasBadge } from "./badgeSystem.js";
-import { advanceCellAngle, cellPosition } from "../../event-server/shared/core/cellRules.js";
+import { advanceCellAngle, cellPosition } from "../core/cellRules.js";
 
 const POOL_MAX_CELLS = 24;
 

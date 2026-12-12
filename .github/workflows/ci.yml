@@ -27,23 +27,49 @@ jobs:
   event-server:
     name: Event server tests
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 1s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Build the Railway event server image
+        uses: docker/build-push-action@v7
         with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: event-server/package-lock.json
-      - name: Test with only the Railway service root
+          context: .
+          file: event-server/Dockerfile
+          load: true
+          tags: slime-event-server:ci
+          cache-from: type=gha,scope=event-server
+          cache-to: type=gha,scope=event-server,mode=max,ignore-error=true
+      - name: Run tests inside the deployment image
+        run: docker run --rm slime-event-server:ci npm test
+      - name: Start the deployment image and check /health
         shell: bash
+        env:
+          EVENT_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports['6379'] }}
+          EVENT_FINALIZE_URL: http://127.0.0.1:8000/api/events/internal/finalize/
+          EVENT_INTERNAL_SECRET: ci-local-only
+          PORT: '8081'
         run: |
-          service_root=$(mktemp -d "$RUNNER_TEMP/event-server.XXXXXX")
-          git archive HEAD:event-server | tar -xf - -C "$service_root"
-          cd "$service_root"
-          npm ci --omit=dev
-          npm test
+          docker run --detach --name slime-event-server --network host \
+            -e EVENT_REDIS_URL -e EVENT_FINALIZE_URL -e EVENT_INTERNAL_SECRET -e PORT \
+            slime-event-server:ci
+          trap 'docker rm -f slime-event-server >/dev/null' EXIT
+          if ! curl -fsS --retry 8 --retry-connrefused --retry-delay 1 --max-time 3 \
+            "http://127.0.0.1:$PORT/health" | jq -e '.ok == true'; then
+            docker logs slime-event-server
+            exit 1
+          fi
 
   django:
     name: Django checks and tests
