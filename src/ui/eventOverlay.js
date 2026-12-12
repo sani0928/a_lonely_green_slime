@@ -56,6 +56,7 @@ export async function showEventOverlay(scene) {
   const signupBtn = el.querySelector("#event-signup-btn");
   const consentRow = el.querySelector("#event-consent-row");
   const consent = el.querySelector("#event-consent");
+  let activeRunId = null;
   applyTranslations(el);
   const close = () => { el.classList.remove("visible"); el.setAttribute("aria-hidden", "true"); scene?.enableMenuButtons?.(); };
   el.querySelector(".guide-overlay-backdrop").onclick = close;
@@ -66,6 +67,11 @@ export async function showEventOverlay(scene) {
   };
   playBtn.onclick = async () => {
     try {
+      if (activeRunId) {
+        close();
+        scene?.startEventGame?.({ run_id: activeRunId });
+        return;
+      }
       if (!consent.checked) { statusText.textContent = t("event.consentRequired"); return; }
       await acceptEventConsent();
       const entry = await createEventEntry();
@@ -78,14 +84,19 @@ export async function showEventOverlay(scene) {
   el.setAttribute("aria-hidden", "false");
   try {
     const [status, leaderboard] = await Promise.all([getEventStatus(), getEventLeaderboard()]);
+    activeRunId = status.active_run_id;
+    const entryClosed = status.status === "open" && Date.now() > Date.parse(status.entry_closes_at);
+    const canEnter = status.status === "open" && !entryClosed;
     rows(el.querySelector("#event-high-score-list"), leaderboard.high_score);
     rows(el.querySelector("#event-aggregate-list"), leaderboard.aggregate);
     signupRow.hidden = !status.signup_required;
-    consentRow.hidden = !status.authenticated || status.signup_required || status.status !== "open" || !status.authoritative_ready;
+    consentRow.hidden = !status.authenticated || status.signup_required || !canEnter || Boolean(activeRunId) || !status.authoritative_ready;
     loginBtn.hidden = status.authenticated || status.signup_required;
-    playBtn.hidden = !status.authenticated || status.signup_required || status.status !== "open" || !status.authoritative_ready;
+    playBtn.hidden = !status.authenticated || status.signup_required || (!canEnter && !activeRunId) || !status.authoritative_ready;
+    playBtn.textContent = t(activeRunId ? "event.resume" : "event.enter");
     if (status.status === "maintenance") statusText.textContent = t("event.maintenance");
     else if (status.status !== "open") statusText.textContent = t("event.closed");
+    else if (entryClosed) statusText.textContent = t("event.entryClosed");
     else if (!status.authoritative_ready) statusText.textContent = t("event.preparing");
     else {
       const locale = getLocale() === "ko" ? "ko-KR" : "en-US";

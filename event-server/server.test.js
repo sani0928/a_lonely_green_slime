@@ -1,0 +1,145 @@
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import http from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { createClient } from "redis";
+import WebSocket from "ws";
+import { EventGameCore } from "./game-core.js";
+
+const redisUrl = process.env.EVENT_TEST_REDIS_URL;
+const runProcess = promisify(execFile);
+
+async function waitFor(check) {
+  const deadline = Date.now() + 6000;
+  while (Date.now() < deadline) {
+    const result = await check();
+    if (result) return result;
+    await delay(25);
+  }
+  assert.fail("Timed out waiting for the event server");
+}
+
+test("startup saves abandoned runs and restores the input sequence for returning sockets", {
+  skip: redisUrl ? false : "Set EVENT_TEST_REDIS_URL to a test Redis database",
+  timeout: 15_000,
+}, async (t) => {
+  const redis = createClient({ url: redisUrl });
+  await redis.connect();
+  const createId = () => "test-" + randomUUID();
+  const abandoned = createId();
+  const returning = createId();
+  const reservation = createId();
+  const replayed = randomUUID();
+  const ticket = createId();
+  t.after(async () => {
+    for (const id of [abandoned, returning, reservation, replayed]) {
+      await redis.del(["event:run:" + id, "event:finalize:saved:" + id]);
+      await redis.hDel("event:finalize:pending", id);
+      await redis.hDel("event:finalize:failed", id);
+    }
+    await redis.del("event:ticket:" + ticket);
+    await redis.close();
+  });
+
+  const now = Date.now();
+  const core = new EventGameCore("integration-seed");
+  core.score = 720;
+  core.elapsed = 150;
+  const checkpoint = {
+    seed: core.seed, state: core.snapshot(), startedAt: now - 150_000, savedAt: now,
+    lastInputSequence: 41, pauseUsed: true,
+  };
+  await redis.set("event:run:" + abandoned, JSON.stringify({ ...checkpoint, reconnectUntil: now + 1500 }));
+  await redis.set("event:run:" + returning, JSON.stringify({ ...checkpoint, savedAt: now - 45_000, reconnectUntil: 0 }));
+  await redis.set("event:run:" + reservation, JSON.stringify({ seed: core.seed, startedAt: now }));
+  await redis.set("event:ticket:" + ticket, JSON.stringify({ run_id: returning, seed: core.seed, resume: true }));
+
+  const finalized = new Map();
+  const replayPosts = [];
+  let replayAvailable = false;
+  const api = http.createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += chunk;
+    const result = JSON.parse(raw);
+    if (result.run_id === replayed) {
+      replayPosts.push(raw);
+      if (!replayAvailable) return response.writeHead(503).end();
+    }
+    finalized.set(result.run_id, result);
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify({ ok: true, status: "finished", score: result.score }));
+  }).listen(0, "127.0.0.1");
+  await once(api, "listening");
+  t.after(() => api.close());
+
+  const env = {
+    ...process.env, PORT: "0", EVENT_REDIS_URL: redisUrl, EVENT_ALLOWED_ORIGIN: "",
+    EVENT_FINALIZE_URL: "http://127.0.0.1:" + api.address().port, EVENT_INTERNAL_SECRET: "integration-key",
+  };
+  const child = spawn(process.execPath, [fileURLToPath(new URL("./server.js", import.meta.url))], {
+    cwd: fileURLToPath(new URL(".", import.meta.url)), env,
+  });
+  t.after(async () => {
+    if (child.exitCode !== null) return;
+    const exited = once(child, "exit");
+    child.kill();
+    await exited;
+  });
+  let log = "";
+  child.stdout.on("data", chunk => { log += chunk; });
+  child.stderr.on("data", chunk => { log += chunk; });
+  const port = await waitFor(() => {
+    if (child.exitCode !== null) assert.fail(log);
+    return /listening on (\d+)/.exec(log)?.[1];
+  });
+  const recovered = await waitFor(async () => {
+    const raw = await redis.get("event:run:" + returning);
+    const saved = raw && JSON.parse(raw);
+    return saved?.reconnectUntil ? saved : null;
+  });
+  assert.equal(recovered.pauseUsed, true);
+  assert.ok(recovered.reconnectUntil > Date.now() + 20_000);
+
+  const socket = new WebSocket("ws://127.0.0.1:" + port);
+  t.after(() => socket.terminate());
+  await once(socket, "open");
+  socket.send(JSON.stringify({ type: "auth", ticket }));
+  const [message] = await once(socket, "message");
+  const ready = JSON.parse(message.toString());
+  assert.equal(ready.type, "ready");
+  assert.equal(ready.last_input_sequence, 41);
+  assert.equal(ready.state.score, 720);
+  socket.send(JSON.stringify({ type: "input", sequence: 42, keys: { right: true } }));
+  await waitFor(async () => {
+    const raw = await redis.get("event:run:" + returning);
+    return raw && JSON.parse(raw).lastInputSequence === 42;
+  });
+  socket.close();
+  await waitFor(() => finalized.has(returning));
+  await waitFor(() => redis.get("event:finalize:saved:" + returning));
+
+  await waitFor(() => finalized.has(abandoned));
+  assert.equal(finalized.get(abandoned).score, 720);
+  assert.equal(finalized.get(abandoned).play_seconds, 150);
+  await waitFor(() => redis.get("event:finalize:saved:" + abandoned));
+  assert.equal(await redis.get("event:run:" + abandoned), null);
+  assert.ok(await redis.get("event:run:" + reservation));
+  assert.equal(finalized.has(reservation), false);
+
+  const body = JSON.stringify({ run_id: replayed, ...core.result() });
+  const failed = JSON.stringify({ body, reason: "Finalize retry limit reached" });
+  await redis.hSet("event:finalize:failed", replayed, failed);
+  const replay = () => runProcess(process.execPath, [fileURLToPath(new URL("./replay-result.js", import.meta.url)), replayed], { env });
+  await assert.rejects(replay(), /Finalize failed: 503/);
+  assert.equal(await redis.hGet("event:finalize:failed", replayed), failed);
+  replayAvailable = true;
+  assert.match((await replay()).stdout, /score 720/);
+  assert.deepEqual(replayPosts, [body, body]);
+  assert.equal(await redis.hExists("event:finalize:failed", replayed), 0);
+  assert.deepEqual(JSON.parse(await redis.get("event:finalize:saved:" + replayed)), { score: 720 });
+});

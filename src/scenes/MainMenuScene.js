@@ -10,6 +10,7 @@ import { showGuideOverlay } from "../ui/guideOverlay.js";
 import { showLeaderboardOverlay } from "../ui/leaderboardOverlay.js";
 import { showNicknameOverlay } from "../ui/nicknameOverlay.js";
 import { showEventOverlay } from "../ui/eventOverlay.js";
+import { getStoredEventRun } from "../api/eventApi.js";
 import {
   applyBgmEnabled,
   getBgmEnabled,
@@ -408,7 +409,11 @@ export default class MainMenuScene extends Phaser.Scene {
       stopSceneBgm(this, 0);
     });
 
-    if (new URLSearchParams(window.location.search).get("event_signup") === "1") {
+    const activeEventRun = getStoredEventRun();
+    if (activeEventRun) {
+      this.disableMenuButtons();
+      this.startEventGame({ run_id: activeEventRun });
+    } else if (new URLSearchParams(window.location.search).get("event_signup") === "1") {
       window.history.replaceState({}, "", `${window.location.pathname}${window.location.hash}`);
       this.time.delayedCall(0, () => showEventOverlay(this));
     }
