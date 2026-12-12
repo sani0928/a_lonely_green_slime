@@ -2,13 +2,17 @@ import hashlib
 import hmac
 import json
 import secrets
+from datetime import timedelta
+from uuid import UUID
 
 from django.conf import settings
+from django.db import transaction
 from django.http import JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.http import require_GET, require_POST
+from redis.exceptions import RedisError
 
 from accounts.models import EventConsent
 from .models import EventRun
@@ -28,15 +32,24 @@ def _event_account(request):
     return request.user.google_account
 
 
+def _recent_active_runs(user):
+    return EventRun.objects.filter(
+        user=user, status=EventRun.Status.ACTIVE,
+        started_at__gt=timezone.now() - timedelta(seconds=MAX_RUN_SECONDS),
+    )
+
+
 def _serialize_status(request):
     info = event_status()
     account = _event_account(request)
+    active_run = _recent_active_runs(request.user).first() if account else None
     return {
         "status": info["status"],
         "consent_version": CONSENT_VERSION,
         "starts_at": info["event"].starts_at.isoformat() if info["event"] else None,
         "ends_at": info["event"].ends_at.isoformat() if info["event"] else None,
         "entry_closes_at": info["entry_closes_at"].isoformat() if info["entry_closes_at"] else None,
+        "active_run_id": str(active_run.id) if active_run else None,
         "max_play_seconds": MAX_RUN_SECONDS,
         "authenticated": bool(account),
         "nickname": account.event_nickname if account else None,
@@ -75,20 +88,49 @@ def create_entry(request):
         return JsonResponse({"detail": "New event entry has closed."}, status=409)
     if not EventConsent.objects.filter(user=request.user, version=CONSENT_VERSION).exists():
         return JsonResponse({"detail": "Event consent is required."}, status=403)
-    # The previous simplified WebSocket scene does not use the normal game's
-    # rules, so it must never certify a ranking score.
     if not settings.EVENT_AUTHORITATIVE_CORE_READY:
         return JsonResponse({"detail": "The verified event game is being prepared."}, status=503)
-    run = EventRun.objects.filter(event=info["event"], user=request.user, status=EventRun.Status.ACTIVE).first()
-    if run is None:
+    run = _recent_active_runs(request.user).filter(event=info["event"]).first()
+    if run is not None:
+        # Keep the original entry flow usable if the first ticket request or socket failed.
+        return _entry_ticket(run, resume=False)
+    with transaction.atomic():
         run = EventRun.objects.create(
             event=info["event"], user=request.user, started_at=timezone.now(),
             seed=secrets.token_hex(32),
         )
+        response = _entry_ticket(run, resume=False)
+        if response.status_code != 200:
+            transaction.set_rollback(True)
+    return response
+
+
+@require_POST
+def resume_entry(request):
+    if not _event_account(request):
+        return JsonResponse({"detail": "Google login is required."}, status=401)
+    payload = _json(request)
     try:
-        ticket = make_ticket(run)
+        run_id = UUID(payload["run_id"])
+        run = EventRun.objects.get(id=run_id, user=request.user)
+    except (AttributeError, KeyError, TypeError, ValueError, EventRun.DoesNotExist):
+        return JsonResponse({"detail": "Unknown run."}, status=404)
+    if run.status == EventRun.Status.FINISHED:
+        return JsonResponse({"run_id": str(run.id), "result": {"score": run.score}})
+    if run.status != EventRun.Status.ACTIVE:
+        return JsonResponse({"detail": "This run has ended."}, status=409)
+    if not settings.EVENT_AUTHORITATIVE_CORE_READY:
+        return JsonResponse({"detail": "The verified event game is being prepared."}, status=503)
+    return _entry_ticket(run, resume=True)
+
+
+def _entry_ticket(run, *, resume):
+    try:
+        ticket = make_ticket(run, resume=resume)
     except RuntimeError as exc:
         return JsonResponse({"detail": str(exc)}, status=503)
+    except RedisError:
+        return JsonResponse({"detail": "Event ticket service is temporarily unavailable."}, status=503)
     return JsonResponse({"run_id": str(run.id), "ticket": ticket, "ws_url": settings.EVENT_GAME_WS_URL, "max_play_seconds": MAX_RUN_SECONDS})
 
 
@@ -117,6 +159,7 @@ def _internal_valid(request):
 
 @csrf_exempt
 @require_POST
+@transaction.atomic
 def finalize_run(request):
     if not _internal_valid(request):
         return JsonResponse({"detail": "Unauthorized event server."}, status=401)
@@ -124,7 +167,7 @@ def finalize_run(request):
     if not payload:
         return JsonResponse({"detail": "Invalid JSON."}, status=400)
     try:
-        run = EventRun.objects.select_related("event").get(id=payload["run_id"])
+        run = EventRun.objects.select_for_update().get(id=payload["run_id"])
     except (EventRun.DoesNotExist, KeyError, ValueError):
         return JsonResponse({"detail": "Unknown run."}, status=404)
     if run.status != EventRun.Status.ACTIVE:
