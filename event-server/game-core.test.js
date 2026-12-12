@@ -32,7 +32,7 @@ test("a restored run preserves server-owned cell and choice state", () => {
   const first = new EventGameCore("restore-seed");
   first.cells.angle = 3.14;
   first.pendingChoice = ["attack", "hp"];
-  const restored = new EventGameCore("ignored", first.snapshot());
+  const restored = new EventGameCore(first.seed, JSON.parse(first.serializeCheckpoint()));
   assert.equal(restored.cells.angle, 3.14);
   assert.deepEqual(restored.pendingChoice, ["attack", "hp"]);
 });
@@ -44,15 +44,18 @@ test("a serialized checkpoint at 150 ticks restores the random stream and subseq
   assert.ok(original.spawnAccumulator > 0);
   original.setInput({ right: true });
 
-  const checkpoint = JSON.parse(JSON.stringify(original.checkpoint()));
+  const checkpoint = JSON.parse(original.serializeCheckpoint());
   const restored = new EventGameCore(original.seed, checkpoint);
+  const coreKeys = Object.keys(original).filter((key) => key !== "seed" && key !== "random");
+  const checkpointKeys = coreKeys.map((key) => key === "killCount" ? "kills" : key).concat("version", "randomState");
+  assert.deepStrictEqual(Object.keys(checkpoint).sort(), checkpointKeys.sort());
 
-  assert.deepEqual(restored.checkpoint(), checkpoint);
+  assert.deepStrictEqual(JSON.parse(restored.serializeCheckpoint()), checkpoint);
   assert.equal(restored.random(), original.random());
   for (let tick = 0; tick < 150; tick += 1) {
     original.tick();
     restored.tick();
-    assert.deepEqual(restored.checkpoint(), original.checkpoint());
+    assert.deepStrictEqual(JSON.parse(restored.serializeCheckpoint()), JSON.parse(original.serializeCheckpoint()));
   }
 });
 
@@ -72,12 +75,22 @@ test("checkpoints keep precise AI timers, all rewards and the original entity co
   original.nextEntityId = 240;
   original.spawnAccumulator = 0.12456789;
 
-  const restored = new EventGameCore(original.seed, JSON.parse(JSON.stringify(original.checkpoint())));
-  assert.deepEqual(restored.enemies, original.enemies);
-  assert.deepEqual(restored.coins, original.coins);
+  const restored = new EventGameCore(original.seed, JSON.parse(original.serializeCheckpoint()));
+  assert.deepStrictEqual(restored.enemies, original.enemies);
+  assert.deepStrictEqual(restored.coins, original.coins);
   assert.equal(restored.nextEnemyId, 120);
   assert.equal(restored.nextEntityId, 240);
   assert.equal(restored.spawnAccumulator, original.spawnAccumulator);
+});
+
+test("legacy, unknown and malformed checkpoints cannot restart the simulation", () => {
+  const original = new EventGameCore("checkpoint-seed");
+  const checkpoint = JSON.parse(original.serializeCheckpoint());
+  assert.throws(() => new EventGameCore(original.seed, original.snapshot()), /Unsupported event checkpoint version/);
+  assert.throws(() => new EventGameCore(original.seed, { ...checkpoint, version: 99 }), /Unsupported event checkpoint version/);
+  for (const invalid of [{ spawnAccumulator: "1" }, { nextEnemyId: 1.5 }, { nextEntityId: 0 }, { randomState: null }]) {
+    assert.throws(() => new EventGameCore(original.seed, { ...checkpoint, ...invalid }), /Invalid event checkpoint/);
+  }
 });
 
 test("enemy kills advance the authoritative difficulty counter", () => {
@@ -106,7 +119,7 @@ test("server-owned shooter projectiles are created and restored", () => {
   });
   core.moveAndResolveEnemies(0.1);
   assert.equal(core.enemyProjectiles.length, 1);
-  const restored = new EventGameCore("ignored", core.snapshot());
+  const restored = new EventGameCore(core.seed, JSON.parse(core.serializeCheckpoint()));
   assert.equal(restored.enemyProjectiles.length, 1);
 });
 
