@@ -1,7 +1,7 @@
 import GameScene from "./GameScene.js";
 import { createEventEntry } from "../api/eventApi.js";
 import * as HudSystem from "../systems/hudSystem.js";
-import { cellPosition } from "../core/cellRules.js";
+import { cellPosition } from "../../event-server/shared/core/cellRules.js";
 import {
   getDirIndexFromVector,
   getEntityMappingForEnemyType,

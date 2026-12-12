@@ -7,13 +7,15 @@
 1. Railway 프로젝트의 환경 선택 메뉴에서 `+ New Environment`를 눌러 `staging`을 만든다.
 2. 운영 서비스 구성이 이미 있다면 `Duplicate Environment`를 선택한다. 아직 이벤트 서버가 없다면 `Empty Environment`를 선택해 아래 서비스를 만든다.
 3. `staging`에 PostgreSQL 서비스(`Postgres`)와 Redis 서비스(`Redis`)를 추가한다.
-4. Django 서비스의 Root Directory를 `backend`로, 이벤트 서버 서비스의 Root Directory를 `event-server`로 설정한다. 각 폴더의 `railway.toml`이 빌드, 마이그레이션, 시작, 헬스체크를 정의한다.
+4. Django 서비스의 Root Directory를 `/backend`로, 이벤트 서버 서비스의 Root Directory를 `/event-server`로 설정한다. Railway Config File 경로에는 각각 `/backend/railway.toml`, `/event-server/railway.toml`을 지정한다.
 5. Django와 이벤트 서버의 Public Domain을 각각 생성한다. 테스트용 프런트가 별도 도메인이라면 그 도메인도 준비한다.
 6. Django와 이벤트 서버의 배포 브랜치를 `staging`으로 설정한다. 운영 서비스는 `main`을 유지한다.
 
 Railway에서 환경을 복제하면 DB와 네트워크도 새 환경으로 분리된다. sealed secret은 복제되지 않으므로 아래 비밀값은 staging에 새로 입력한다.
 
 이벤트 서버는 `package-lock.json`을 감지한 Railway의 기본 Node 설치 단계에 맡긴다. 서비스 Settings의 Build Command에 별도로 `npm ci`를 입력하지 않는다. `npm ci`가 `node_modules/.cache` 잠금 오류로 실패했다면 위 설정을 비운 뒤 같은 커밋을 다시 배포한다.
+
+Railway는 `/event-server` 아래의 파일만 이벤트 서버 빌드에 가져온다. 웹 프런트와 이벤트 서버가 사용하는 공통 게임 규칙과 상수는 `event-server/shared/`에 있다. GitHub Actions는 `event-server`만 임시 경로에 추출한 뒤 의존성을 설치하고 테스트를 실행해 공통 모듈을 불러올 수 있는지 확인한다.
 
 ## Staging 변수
 

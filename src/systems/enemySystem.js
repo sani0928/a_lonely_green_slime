@@ -1,4 +1,4 @@
-﻿import {
+import {
   ENEMY_SPAWN_MARGIN,
   ENEMY_BASE_HP,
   ENEMY_HP_PER_DIFFICULTY,
@@ -31,7 +31,7 @@ import {
   getFrameIndex,
   getScaleForSize,
 } from "../render/entitySprites.js";
-import { randomFrom, randomInt } from "../core/random.js";
+import { randomFrom, randomInt } from "../../event-server/shared/core/random.js";
 
 const TIER_TO_TYPES = {
   weak: ["runner", "mite"],

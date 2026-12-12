@@ -1,4 +1,4 @@
-﻿import {
+import {
   PLAYER_SPEED_CAP,
   PLAYER_SPEED_RAMP_SEC,
   ENEMY_SPEED_FACTOR_MAX,
@@ -20,8 +20,8 @@
   ENDLESS_CAP_STEP,
   ENDLESS_CAP_MAX,
 } from "../config/constants.js";
-import { randomFrom } from "../core/random.js";
-import { difficultyProfileAt, maxActiveEnemiesAt, phaseAt, pickTier } from "../core/difficulty.js";
+import { randomFrom } from "../../event-server/shared/core/random.js";
+import { difficultyProfileAt, maxActiveEnemiesAt, phaseAt, pickTier } from "../../event-server/shared/core/difficulty.js";
 
 export function getCurrentPhase(scene) {
   return phaseAt(scene?.elapsedTime ?? 0);
