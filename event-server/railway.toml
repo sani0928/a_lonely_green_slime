@@ -1,7 +1,15 @@
 [build]
 builder = "DOCKERFILE"
 dockerfilePath = "event-server/Dockerfile"
-watchPatterns = ["/event-server/**", "/package.json", "/src/core/**", "/src/config/constants.js"]
+watchPatterns = [
+  "/event-server/Dockerfile",
+  "/event-server/railway.toml",
+  "/event-server/package.json",
+  "/event-server/package-lock.json",
+  "/event-server/*.js",
+  "/src/core/**",
+  "/src/config/constants.js",
+]
 
 [deploy]
 healthcheckPath = "/health"

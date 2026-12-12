@@ -7,13 +7,23 @@
 1. Railway 프로젝트의 환경 선택 메뉴에서 `+ New Environment`를 눌러 `staging`을 만든다.
 2. 운영 서비스 구성이 이미 있다면 `Duplicate Environment`를 선택한다. 아직 이벤트 서버가 없다면 `Empty Environment`를 선택해 아래 서비스를 만든다.
 3. `staging`에 PostgreSQL 서비스(`Postgres`)와 Redis 서비스(`Redis`)를 추가한다.
-4. Django 서비스의 Root Directory를 `/backend`로, 이벤트 서버 서비스의 Root Directory를 저장소 루트(`/`)로 설정한다. Railway Config File 경로에는 각각 `/backend/railway.toml`, `/event-server/railway.toml`을 지정한다. 이벤트 서버의 Settings에 기존 Build Command나 Start Command가 입력되어 있으면 비워 Dockerfile의 명령을 사용한다.
+4. Django 서비스의 Root Directory를 `/backend`로 설정하고, Railway Config File에 `/backend/railway.toml`을 지정한다. 이벤트 서버는 아래 [머지 직후 이벤트 서버 설정 전환](#머지-직후-이벤트-서버-설정-전환) 절차를 따른다.
 5. Django와 이벤트 서버의 Public Domain을 각각 생성한다. 테스트용 프런트가 별도 도메인이라면 그 도메인도 준비한다.
-6. Django와 이벤트 서버의 배포 브랜치를 `staging`으로 설정한다. 운영 서비스는 `main`을 유지한다.
+6. Django와 이벤트 서버의 배포 브랜치를 `staging`으로 설정한다. 운영 서비스의 배포 브랜치는 `master`다.
 
 Railway에서 환경을 복제하면 DB와 네트워크도 새 환경으로 분리된다. sealed secret은 복제되지 않으므로 아래 비밀값은 staging에 새로 입력한다.
 
-이벤트 서버의 `event-server/Dockerfile`은 저장소 루트를 빌드 컨텍스트로 사용한다. 이벤트 서버 의존성을 설치하고 공통 게임 규칙 `src/core/`와 상수 `src/config/constants.js`를 기존 경로 구조 그대로 이미지에 포함한다. Railway는 `event-server/`, 루트 `package.json`, 공통 규칙이나 상수가 변경되면 새로 배포한다. GitHub Actions는 같은 Dockerfile로 이미지를 빌드해 테스트를 실행하고, Redis에 연결한 서버가 `/health`에서 `ok: true`를 반환하는지 확인한다.
+## 머지 직후 이벤트 서버 설정 전환
+
+배포 브랜치에 새 Dockerfile과 Railway 설정이 반영된 후에 진행한다. 머지 전에 루트를 바꾸면 Railway가 저장소 루트에서 기존 시작 명령을 실행해 이벤트 서버가 기동하지 못할 수 있다.
+
+1. Railway에서 대상 환경의 이벤트 서버 **Settings**를 열고 **Root Directory**를 `/`로 설정한다.
+2. **Railway Config File**을 `/event-server/railway.toml`로 설정한다.
+3. 사용자 지정 **Build Command**와 **Start Command**를 모두 비우고 설정을 적용한다.
+4. 명령 팔레트에서 **Deploy Latest Commit**을 실행한다. 배포 화면에서 최신 커밋 SHA와 `/health`의 `ok: true` 응답을 확인한다. [Railway 배포 작업](https://docs.railway.com/deployments/deployment-actions)
+5. 운영 서비스에서 이후 자동 배포를 CI 성공 뒤에 시작하려면 **Settings**의 **Wait for CI**를 켠다. 이 저장소의 CI는 `master` push에서 실행된다. [Railway 자동 배포](https://docs.railway.com/deployments/github-autodeploys)
+
+이벤트 서버의 `event-server/Dockerfile`은 저장소 루트를 빌드 컨텍스트로 사용한다. 이벤트 서버 의존성을 설치하고 공통 게임 규칙 `src/core/`와 상수 `src/config/constants.js`를 기존 경로 구조 그대로 이미지에 포함한다. Railway는 이벤트 서버 코드·의존성·배포 설정과 공통 게임 모듈을 감시한다. GitHub Actions는 같은 Dockerfile로 이미지를 빌드해 테스트를 실행하고, Redis에 연결한 서버가 `/health`에서 `ok: true`를 반환하는지 확인한다.
 
 ## Staging 변수
 
