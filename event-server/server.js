@@ -37,7 +37,12 @@ const decompress = promisify(gunzip);
 
 if (!redisUrl || !finalizeUrl || !internalSecret) throw new Error("EVENT_REDIS_URL, EVENT_FINALIZE_URL, and EVENT_INTERNAL_SECRET are required.");
 
-const redis = createClient({ url: redisUrl });
+const redis = createClient({
+  url: redisUrl,
+  disableOfflineQueue: true,
+  pingInterval: 5_000,
+  socket: { socketTimeout: 10_000 },
+});
 redis.on("error", (error) => console.error("Event Redis error:", error.message));
 await redis.connect();
 const games = new Map();
@@ -97,13 +102,17 @@ function finishGame(game, result) {
   results.enqueue({ run_id: game.runId, ...(result ?? game.core.result()), pause_used: game.pauseUsed });
 }
 
-function disconnectGame(game, until = Date.now() + reconnectMs) {
+function disconnectGame(game) {
   if (game.finalizing || game.sockets.size > 0) return;
-  if (game.pauseUsed && !game.reconnectUntil) return finishGame(game);
+  if (game.pauseUsed) return finishGame(game);
   game.pauseUsed = true;
+  waitForReconnect(game, Date.now() + reconnectMs);
+}
+
+function waitForReconnect(game, until) {
   game.paused = true;
   game.core.setInput({});
-  game.reconnectUntil ||= until;
+  game.reconnectUntil = until;
   const remaining = game.reconnectUntil - Date.now();
   if (remaining <= 0) return finishGame(game);
   clearTimeout(game.reconnectTimer);
@@ -135,9 +144,14 @@ async function restoreGame(ticket, recovering = false) {
   let restored;
   let core;
   try {
-    restored = saved ? JSON.parse(saved) : null;
-    if (restored?.state && !restored.stateGzip) {
-      if (restored.state.version !== undefined || !Number.isFinite(restored.state.score) || !Number.isFinite(restored.state.elapsed)) {
+    restored = saved === null ? null : JSON.parse(saved);
+    if (saved !== null && (!restored || typeof restored !== "object" || Array.isArray(restored))) {
+      throw new Error("Invalid event checkpoint envelope");
+    }
+    const compressed = restored && Object.hasOwn(restored, "stateGzip");
+    if (!compressed && restored && Object.hasOwn(restored, "state")) {
+      if (!restored.state || restored.state.version !== undefined ||
+          !Number.isFinite(restored.state.score) || !Number.isFinite(restored.state.elapsed)) {
         throw new Error("Invalid legacy event snapshot");
       }
       const game = { runId, sockets: new Set(), pauseUsed: Boolean(restored.pauseUsed) };
@@ -146,15 +160,18 @@ async function restoreGame(ticket, recovering = false) {
       finishGame(game, EventGameCore.resultFromSnapshot(restored.state));
       return game;
     }
-    if (recovering && !restored?.stateGzip) return null;
-    const state = restored?.stateGzip
+    if (!compressed && restored && Object.hasOwn(restored, "savedAt")) throw new Error("Missing event checkpoint state");
+    if (recovering && !compressed) return null;
+    const state = compressed
       ? JSON.parse(await decompress(Buffer.from(restored.stateGzip, "base64")))
       : null;
-    if (restored?.stateGzip && !state) throw new Error("Missing event checkpoint state");
+    if (compressed && !state) throw new Error("Missing event checkpoint state");
     core = new EventGameCore(restored?.seed || ticket.seed, state);
   } catch (error) {
+    if (saved === null) throw error;
     console.error(`Could not restore event run ${runId}: ${error.message}`);
-    return null;
+    const archived = await results.archiveCheckpoint(runId, saved, error.message);
+    return archived ? { finalMessage: { type: "save_failed" } } : null;
   }
   const game = {
     runId,
@@ -171,7 +188,7 @@ async function restoreGame(ticket, recovering = false) {
   };
   if (!restored) await persistGame(game);
   games.set(runId, game);
-  if (game.reconnectUntil && Date.now() >= game.reconnectUntil) {
+  if (!recovering && game.reconnectUntil && Date.now() >= game.reconnectUntil) {
     finishGame(game);
     return game;
   }
@@ -180,10 +197,11 @@ async function restoreGame(ticket, recovering = false) {
     finishGame(game);
     return game;
   }
-  if (recovering) {
-    disconnectGame(game, (restored.savedAt || Date.now()) + reconnectMs);
-    if (game.finalizing) return game;
-  }
+  if (!recovering) startGameClock(game);
+  return game;
+}
+
+function startGameClock(game) {
   game.timer = setInterval(() => {
     const now = Date.now();
     // Event timing is wall-clock based. UI pauses and reconnect grace periods
@@ -207,16 +225,25 @@ async function restoreGame(ticket, recovering = false) {
       saveCheckpoint(game);
     }
   }, tickMs);
-  return game;
 }
 
 // Reservations without a simulation snapshot have never played. Recovery arms
-// a disconnect deadline for checkpoints so abandoned runs also get finalized.
+// deadlines when the server can accept connections, independently of pauseUsed.
+const recoveryStartedAt = Date.now();
 for await (const keys of redis.scanIterator({ MATCH: "event:run:*" })) {
   for (const key of keys) {
     const runId = key.slice("event:run:".length);
     if (!games.has(runId)) await restoreGame({ run_id: runId, resume: true }, true);
   }
+}
+const recoveryCompletedAt = Date.now();
+for (const game of games.values()) {
+  if (game.finalizing) continue;
+  const remaining = game.reconnectUntil
+    ? Math.max(0, Math.min(reconnectMs, game.reconnectUntil - recoveryStartedAt))
+    : reconnectMs;
+  waitForReconnect(game, recoveryCompletedAt + remaining);
+  if (!game.finalizing) startGameClock(game);
 }
 
 const server = http.createServer((request, response) => {

@@ -18,25 +18,20 @@ function fakeRedis() {
     failed,
     keys,
     async hSet(key, field, value) {
-      assert.equal(key, pendingKey);
-      pending[field] = value;
+      assert.ok([pendingKey, failedKey].includes(key));
+      (key === pendingKey ? pending : failed)[field] = value;
     },
     async hGetAll(key) {
       assert.equal(key, pendingKey);
       return { ...pending };
     },
     async get(key) { return keys.get(key); },
-    async hGet(key, field) { assert.equal(key, failedKey); return failed[field]; },
+    async hExists(key, field) { return Object.hasOwn(key === pendingKey ? pending : failed, field); },
     multi() {
       const operations = [];
       return {
         set(key, value) { operations.push(() => keys.set(key, value)); return this; },
         del(key) { operations.push(() => keys.delete(key)); return this; },
-        hSet(key, field, value) {
-          assert.equal(key, failedKey);
-          operations.push(() => { failed[field] = value; });
-          return this;
-        },
         hDel(key, field) {
           assert.equal(key, pendingKey);
           operations.push(() => delete pending[field]);
@@ -150,4 +145,34 @@ test("recovery respects the original retry count and duration", async () => {
     assert.equal(JSON.parse(redis.failed[result.run_id]).attempts, job.attempts);
     assert.equal(requests, 0);
   }
+});
+
+test("Redis cleanup stops at its own limit and leaves the durable result intact", async () => {
+  const redis = fakeRedis();
+  const multi = redis.multi;
+  const done = Promise.withResolvers();
+  let cleanupAttempts = 0;
+  let requests = 0;
+  redis.multi = () => {
+    const transaction = multi();
+    transaction.exec = async () => {
+      cleanupAttempts += 1;
+      throw new Error("Redis failed during cleanup");
+    };
+    return transaction;
+  };
+  const store = createResultStore(redis, {
+    ...settings, maxCleanupAttempts: 2,
+    onStatus() {},
+    onComplete: (_, message) => done.resolve(message),
+    fetchResult: async () => { requests += 1; return acknowledged(); },
+  });
+
+  store.enqueue(result);
+  assert.deepEqual(await Promise.race([done.promise, delay(1000, "timed out")]), { type: "finished", result: { score: 240 } });
+  assert.equal(cleanupAttempts, 2);
+  assert.equal(requests, 1);
+  assert.equal(JSON.parse(redis.pending[result.run_id]).body, JSON.stringify(result));
+  assert.equal(redis.keys.has(runKey(result.run_id)), true);
+  assert.equal(store.status(result.run_id), undefined);
 });
