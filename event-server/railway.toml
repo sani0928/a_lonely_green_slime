@@ -1,5 +1,17 @@
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "event-server/Dockerfile"
+watchPatterns = [
+  "/event-server/Dockerfile",
+  "/event-server/railway.toml",
+  "/event-server/package.json",
+  "/event-server/package-lock.json",
+  "/event-server/*.js",
+  "/src/core/**",
+  "/src/config/constants.js",
+]
+
 [deploy]
-startCommand = "npm start"
 healthcheckPath = "/health"
 healthcheckTimeout = 100
 restartPolicyType = "ON_FAILURE"
