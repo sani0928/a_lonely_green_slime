@@ -69,7 +69,7 @@ async function consumeTicket(ticket) {
 async function persistGame(game) {
   await redis.set(runKey(game.runId), JSON.stringify({
     seed: game.core.seed,
-    state: game.core.snapshot(),
+    state: game.core.checkpoint(),
     pauseUsed: game.pauseUsed,
     reconnectUntil: game.reconnectUntil,
     startedAt: game.startedAt,
@@ -202,6 +202,7 @@ wss.on("connection", (socket, request) => {
         return;
       }
       clearTimeout(game.reconnectTimer);
+      game.core.setInput({});
       game.paused = false;
       if (game.reconnectUntil) {
         game.reconnectUntil = 0;

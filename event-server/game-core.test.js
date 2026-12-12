@@ -37,6 +37,49 @@ test("a restored run preserves server-owned cell and choice state", () => {
   assert.deepEqual(restored.pendingChoice, ["attack", "hp"]);
 });
 
+test("a serialized checkpoint at 150 ticks restores the random stream and subsequent ticks", () => {
+  const original = new EventGameCore("restart-check");
+  for (let tick = 0; tick < 150; tick += 1) original.tick();
+  assert.ok(original.enemies.length > 0);
+  assert.ok(original.spawnAccumulator > 0);
+  original.setInput({ right: true });
+
+  const checkpoint = JSON.parse(JSON.stringify(original.checkpoint()));
+  const restored = new EventGameCore(original.seed, checkpoint);
+
+  assert.deepEqual(restored.checkpoint(), checkpoint);
+  assert.equal(restored.random(), original.random());
+  for (let tick = 0; tick < 150; tick += 1) {
+    original.tick();
+    restored.tick();
+    assert.deepEqual(restored.checkpoint(), original.checkpoint());
+  }
+});
+
+test("checkpoints keep precise AI timers, all rewards and the original entity counters", () => {
+  const original = new EventGameCore("checkpoint-seed");
+  original.enemies.push({
+    id: 11, enemyType: "shooter", type: "enemy", x: 28.25, y: 42.875,
+    nextShotAt: 1.465, preferredAngle: 0.37, baseAggroRadius: null,
+  });
+  original.enemies.push({
+    id: 12, enemyType: "runner", type: "enemy", x: 29.25, y: 44.875,
+    roamAngle: 1.2, aggro: true, baseAggroRadius: 307,
+    knockbackUntil: 1.324, knockbackX: 0.12, knockbackY: 0.39,
+  });
+  for (let coin = 0; coin < 181; coin += 1) original.spawnCoin(12.25, 17.75, 10);
+  original.nextEnemyId = 120;
+  original.nextEntityId = 240;
+  original.spawnAccumulator = 0.12456789;
+
+  const restored = new EventGameCore(original.seed, JSON.parse(JSON.stringify(original.checkpoint())));
+  assert.deepEqual(restored.enemies, original.enemies);
+  assert.deepEqual(restored.coins, original.coins);
+  assert.equal(restored.nextEnemyId, 120);
+  assert.equal(restored.nextEntityId, 240);
+  assert.equal(restored.spawnAccumulator, original.spawnAccumulator);
+});
+
 test("enemy kills advance the authoritative difficulty counter", () => {
   const core = new EventGameCore("kill-seed");
   core.enemies.push({ id: 1, enemyType: "runner", x: core.player.x + 50, y: core.player.y, hp: 1, maxHp: 1, speed: 0, scoreValue: 10 });
