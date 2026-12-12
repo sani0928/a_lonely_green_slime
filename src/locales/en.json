@@ -235,6 +235,7 @@
     "finished": "Event finished. Verified score: {{score}}",
     "saving": "Saving your event result...",
     "retryingSave": "The result service is temporarily unavailable. Saving will retry automatically...",
+    "saveFailed": "Could not confirm that your event result was saved.",
     "runEnded": "The event run has ended.",
     "reconnecting": "Connection lost. Restoring your one allowed 30-second pause...",
     "reconnectFailed": "Unable to restore the event run.",

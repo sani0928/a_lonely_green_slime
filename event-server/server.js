@@ -45,12 +45,12 @@ const results = createResultStore(redis, {
     const game = games.get(runId);
     if (game) broadcast(game, { type: "saving", status });
   },
-  onSaved(runId, result) {
+  onComplete(runId, message) {
     const game = games.get(runId);
     if (!game) return;
-    game.result = result;
+    game.finalMessage = message;
     games.delete(runId);
-    broadcast(game, { type: "finished", result });
+    broadcast(game, message);
   },
 });
 await results.recover();
@@ -74,6 +74,7 @@ async function persistGame(game) {
     reconnectUntil: game.reconnectUntil,
     startedAt: game.startedAt,
     lastInputSequence: game.lastInputSequence,
+    savedAt: Date.now(),
   }), { EX: 3_900 });
 }
 
@@ -89,6 +90,20 @@ function finishGame(game) {
   results.enqueue({ run_id: game.runId, ...game.core.result(), pause_used: game.pauseUsed });
 }
 
+function disconnectGame(game, until = Date.now() + reconnectMs) {
+  if (game.finalizing || game.sockets.size > 0) return;
+  if (game.pauseUsed && !game.reconnectUntil) return finishGame(game);
+  game.pauseUsed = true;
+  game.paused = true;
+  game.core.setInput({});
+  game.reconnectUntil ||= until;
+  const remaining = game.reconnectUntil - Date.now();
+  if (remaining <= 0) return finishGame(game);
+  clearTimeout(game.reconnectTimer);
+  saveCheckpoint(game);
+  game.reconnectTimer = setTimeout(() => finishGame(game), remaining);
+}
+
 function loadGame(ticket) {
   const runId = ticket.run_id;
   if (games.has(runId)) return games.get(runId);
@@ -98,18 +113,20 @@ function loadGame(ticket) {
   return loadingGames.get(runId);
 }
 
-async function restoreGame(ticket) {
+async function restoreGame(ticket, recovering = false) {
   const runId = ticket.run_id;
   if (results.status(runId)) {
+    if (recovering) return null;
     const game = { runId, sockets: new Set(), finalizing: true };
     games.set(runId, game);
     return game;
   }
   const receipt = await results.receipt(runId);
-  if (receipt) return { result: receipt };
+  if (receipt) return { finalMessage: receipt };
   const saved = await redis.get(runKey(runId));
   if (!saved && (ticket.resume || (ticket.started_at_ms && Date.now() >= ticket.started_at_ms + maxPlayMs))) return null;
   const restored = saved ? JSON.parse(saved) : null;
+  if (recovering && !restored?.state) return null;
   const core = new EventGameCore(restored?.seed || ticket.seed, restored?.state || null);
   const game = {
     runId,
@@ -133,6 +150,10 @@ async function restoreGame(ticket) {
     core.finished = true;
     finishGame(game);
     return game;
+  }
+  if (recovering) {
+    disconnectGame(game, (restored.savedAt || Date.now()) + reconnectMs);
+    if (game.finalizing) return game;
   }
   game.timer = setInterval(() => {
     const now = Date.now();
@@ -160,6 +181,15 @@ async function restoreGame(ticket) {
   return game;
 }
 
+// Reservations without a simulation snapshot have never played. Recovery arms
+// a disconnect deadline for checkpoints so abandoned runs also get finalized.
+for await (const keys of redis.scanIterator({ MATCH: "event:run:*" })) {
+  for (const key of keys) {
+    const runId = key.slice("event:run:".length);
+    if (!games.has(runId)) await restoreGame({ run_id: runId, resume: true }, true);
+  }
+}
+
 const server = http.createServer((request, response) => {
   if (request.url === "/health") {
     response.writeHead(200, { "content-type": "application/json" });
@@ -184,13 +214,16 @@ wss.on("connection", (socket, request) => {
       const ticket = await consumeTicket(message.ticket);
       if (!ticket) throw new Error("Expired event ticket.");
       game = await loadGame(ticket);
-      if (socket.readyState !== 1) return;
+      if (socket.readyState !== 1) {
+        if (game?.sockets && !game.reconnectUntil) disconnectGame(game);
+        return;
+      }
       if (!game) {
         socket.close(4004, "Event run no longer available");
         return;
       }
-      if (game.result) {
-        socket.send(JSON.stringify({ type: "finished", result: game.result }));
+      if (game.finalMessage) {
+        socket.send(JSON.stringify(game.finalMessage));
         return;
       }
       if (game.sockets.size > 0) throw new Error("This event run is already connected on another device.");
@@ -246,15 +279,8 @@ wss.on("connection", (socket, request) => {
   socket.on("close", () => {
     if (!authenticated || !game) return;
     game.sockets.delete(socket);
-    if (game.sockets.size > 0 || game.finalizing) return;
-    if (game.pauseUsed) return finishGame(game);
-    game.pauseUsed = true;
-    game.paused = true;
-    game.core.setInput({});
-    game.reconnectUntil = Date.now() + reconnectMs;
-    saveCheckpoint(game);
-    game.reconnectTimer = setTimeout(() => finishGame(game), reconnectMs);
+    disconnectGame(game);
   });
 });
 
-server.listen(port, () => console.log(`Event server listening on ${port}`));
+server.listen(port, () => console.log(`Event server listening on ${server.address().port}`));
