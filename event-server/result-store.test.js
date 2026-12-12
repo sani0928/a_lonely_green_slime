@@ -6,13 +6,16 @@ import test from "node:test";
 import { createResultStore, runKey } from "./result-store.js";
 
 const pendingKey = "event:finalize:pending";
+const failedKey = "event:finalize:failed";
 const result = { run_id: "run-1", score: 240, play_seconds: 59, state: { kills: 7 } };
 
 function fakeRedis() {
   const pending = {};
+  const failed = {};
   const keys = new Map([[runKey(result.run_id), "checkpoint"]]);
   return {
     pending,
+    failed,
     keys,
     async hSet(key, field, value) {
       assert.equal(key, pendingKey);
@@ -23,11 +26,17 @@ function fakeRedis() {
       return { ...pending };
     },
     async get(key) { return keys.get(key); },
+    async hGet(key, field) { assert.equal(key, failedKey); return failed[field]; },
     multi() {
       const operations = [];
       return {
         set(key, value) { operations.push(() => keys.set(key, value)); return this; },
         del(key) { operations.push(() => keys.delete(key)); return this; },
+        hSet(key, field, value) {
+          assert.equal(key, failedKey);
+          operations.push(() => { failed[field] = value; });
+          return this;
+        },
         hDel(key, field) {
           assert.equal(key, pendingKey);
           operations.push(() => delete pending[field]);
@@ -40,6 +49,7 @@ function fakeRedis() {
 }
 
 const settings = { finalizeUrl: "https://example.test/finalize/", internalSecret: "test-key", retryDelayMs: 5 };
+const acknowledged = () => Response.json({ ok: true, score: result.score });
 
 test("the first send waits for the Redis write and uses the stored body", async () => {
   const redis = fakeRedis();
@@ -53,13 +63,13 @@ test("the first send waits for the Redis write and uses the stored body", async 
   const store = createResultStore(redis, {
     ...settings,
     onStatus() {},
-    onSaved: (_, saved) => done.resolve(saved),
+    onComplete: (_, message) => done.resolve(message),
     async fetchResult(url, request) {
       assert.equal(url, settings.finalizeUrl);
-      assert.equal(redis.pending[result.run_id], request.body);
+      assert.equal(JSON.parse(redis.pending[result.run_id]).body, request.body);
       const signature = createHmac("sha256", settings.internalSecret).update(request.body).digest("hex");
       assert.equal(request.headers["X-Event-Signature"], signature);
-      return { ok: true };
+      return acknowledged();
     },
   });
 
@@ -67,10 +77,10 @@ test("the first send waits for the Redis write and uses the stored body", async 
   assert.equal(store.status(result.run_id), "saving");
   assert.deepEqual(redis.pending, {});
   gate.resolve();
-  assert.deepEqual(await done.promise, result);
+  assert.deepEqual(await done.promise, { type: "finished", result: { score: 240 } });
   assert.deepEqual(redis.pending, {});
   assert.equal(redis.keys.has(runKey(result.run_id)), false);
-  assert.deepEqual(await store.receipt(result.run_id), { score: 240 });
+  assert.deepEqual(await store.receipt(result.run_id), { type: "finished", result: { score: 240 } });
 });
 
 test("startup recovery retries a Django error and a hung request without changing the result", async () => {
@@ -84,21 +94,60 @@ test("startup recovery retries a Django error and a hung request without changin
     ...settings,
     requestTimeoutMs: 15,
     onStatus: (_, status) => statuses.push(status),
-    onSaved: (_, saved) => done.resolve(saved),
+    onComplete: (_, message) => done.resolve(message),
     async fetchResult(_, request) {
       bodies.push(request.body);
-      assert.equal(redis.pending[result.run_id], body);
+      assert.equal(JSON.parse(redis.pending[result.run_id]).body, body);
       assert.equal(redis.keys.has(runKey(result.run_id)), true);
       if (bodies.length === 1) return { ok: false, status: 503 };
       if (bodies.length === 2) await delay(1000, undefined, { signal: request.signal });
-      return { ok: true };
+      return acknowledged();
     },
   });
 
   await store.recover();
-  assert.deepEqual(await Promise.race([done.promise, delay(1000, "timed out", { ref: false })]), result);
+  assert.deepEqual(await Promise.race([done.promise, delay(1000, "timed out", { ref: false })]), { type: "finished", result: { score: 240 } });
   assert.deepEqual(bodies, [body, body, body]);
   assert.deepEqual(statuses, ["saving", "retrying", "retrying"]);
   assert.deepEqual(redis.pending, {});
   assert.equal(redis.keys.has(runKey(result.run_id)), false);
+});
+
+test("a permanent 404 and a held run are retained for diagnosis without a score receipt", async () => {
+  for (const response of [new Response(null, { status: 404 }), Response.json({ ok: true, status: "held", score: 999 })]) {
+    const redis = fakeRedis();
+    const done = Promise.withResolvers();
+    let requests = 0;
+    const store = createResultStore(redis, {
+      ...settings,
+      onStatus() {},
+      onComplete: (_, message) => done.resolve(message),
+      fetchResult: async () => { requests += 1; return response; },
+    });
+    store.enqueue(result);
+    assert.deepEqual(await done.promise, { type: "save_failed" });
+    assert.deepEqual(await store.receipt(result.run_id), { type: "save_failed" });
+    assert.equal(JSON.parse(redis.failed[result.run_id]).body, JSON.stringify(result));
+    assert.deepEqual(redis.pending, {});
+    assert.equal(requests, 1);
+  }
+});
+
+test("recovery respects the original retry count and duration", async () => {
+  for (const job of [{ queuedAt: Date.now(), attempts: 2 }, { queuedAt: Date.now() - 60_000, attempts: 1 }]) {
+    const redis = fakeRedis();
+    await redis.hSet(pendingKey, result.run_id, JSON.stringify({ body: JSON.stringify(result), ...job }));
+    const done = Promise.withResolvers();
+    let requests = 0;
+    const store = createResultStore(redis, {
+      ...settings, maxAttempts: 2, retryWindowMs: 30_000,
+      onStatus() {},
+      onComplete: (_, message) => done.resolve(message),
+      fetchResult: async () => { requests += 1; return acknowledged(); },
+    });
+    await store.recover();
+    assert.deepEqual(await done.promise, { type: "save_failed" });
+    assert.equal(JSON.parse(redis.failed[result.run_id]).attempts, job.attempts);
+    assert.equal(requests, 0);
+  }
 });

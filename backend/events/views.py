@@ -171,7 +171,10 @@ def finalize_run(request):
     except (EventRun.DoesNotExist, KeyError, ValueError):
         return JsonResponse({"detail": "Unknown run."}, status=404)
     if run.status != EventRun.Status.ACTIVE:
-        return JsonResponse({"ok": True, "status": run.status, "idempotent": True})
+        result = {"ok": True, "status": run.status, "idempotent": True}
+        if run.status == EventRun.Status.FINISHED:
+            result["score"] = run.score
+        return JsonResponse(result)
     score = max(0, int(payload.get("score", 0)))
     play_seconds = min(MAX_RUN_SECONDS, max(0.0, float(payload.get("play_seconds", 0))))
     run.score = score
@@ -183,4 +186,4 @@ def finalize_run(request):
     run.status = EventRun.Status.FINISHED
     run.save(update_fields=["score", "play_seconds", "is_clear", "pause_used", "final_state_hash", "finished_at", "status"])
     refresh_prizes(run.event)
-    return JsonResponse({"ok": True, "score": run.score})
+    return JsonResponse({"ok": True, "status": run.status, "score": run.score})

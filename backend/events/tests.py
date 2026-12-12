@@ -11,7 +11,7 @@ from redis.exceptions import ConnectionError
 
 from accounts.models import EventConsent, GoogleAccount
 from .models import Event, EventPrize, EventRun
-from .services import CONSENT_VERSION, event_status, ranking_rows, refresh_prizes, state_hash
+from .services import CONSENT_VERSION, event_status, make_ticket, ranking_rows, refresh_prizes, state_hash
 
 
 class EventRankingTests(TestCase):
@@ -110,15 +110,36 @@ class EventRunApiTests(TestCase):
             self.assertEqual(self.client.post("/api/events/entry/").status_code, 503)
         self.assertFalse(EventRun.objects.exists())
 
+    @patch("events.services.redis_client")
+    def test_entry_reserves_state_with_nx_and_resume_only_mints_a_ticket(self, redis_client):
+        pipe = redis_client.return_value.pipeline.return_value.__enter__.return_value
+        ticket = make_ticket(self.run, resume=False)
+        reservation, entry = pipe.set.call_args_list
+        self.assertEqual(reservation.args[0], f"event:run:{self.run.id}")
+        self.assertTrue(reservation.kwargs["nx"])
+        self.assertEqual(json.loads(reservation.args[1])["startedAt"], int(self.started.timestamp() * 1000))
+        self.assertEqual(entry.args[0], f"event:ticket:{ticket}")
+        self.assertFalse(json.loads(entry.args[1])["resume"])
+        pipe.execute.assert_called_once()
+
+        pipe.reset_mock()
+        ticket = make_ticket(self.run, resume=True)
+        pipe.set.assert_called_once()
+        self.assertEqual(pipe.set.call_args.args[0], f"event:ticket:{ticket}")
+        self.assertTrue(json.loads(pipe.set.call_args.args[1])["resume"])
+
     def test_duplicate_finalize_keeps_the_original_result_and_prizes(self):
         self.assertEqual(self.finalize().status_code, 200)
         self.run.refresh_from_db()
         finished_at = self.run.finished_at
         winner = EventPrize.objects.get(event=self.event, category=EventPrize.Category.HIGH_SCORE)
 
-        repeated = self.finalize(score=999, play_seconds=3600, state={"kills": 99})
+        with patch.object(EventRun.objects, "select_for_update", wraps=EventRun.objects.select_for_update) as lock:
+            repeated = self.finalize(score=999, play_seconds=3600, state={"kills": 99})
+        lock.assert_called_once()
         self.assertEqual(repeated.status_code, 200)
         self.assertTrue(repeated.json()["idempotent"])
+        self.assertEqual(repeated.json()["score"], 120)
         self.run.refresh_from_db()
         winner.refresh_from_db()
         self.assertEqual(self.run.score, 120)
@@ -127,6 +148,15 @@ class EventRunApiTests(TestCase):
         self.assertEqual(self.run.final_state_hash, state_hash({"kills": 2}))
         self.assertEqual(winner.score, 120)
         self.assertEqual(self.resume().json(), {"run_id": str(self.run.id), "result": {"score": 120}})
+
+    def test_excluded_runs_never_acknowledge_a_verified_score(self):
+        for status in [EventRun.Status.HELD, EventRun.Status.INVALID]:
+            with self.subTest(status=status):
+                self.run.status = status
+                self.run.save(update_fields=["status"])
+                response = self.finalize()
+                self.assertEqual(response.json(), {"ok": True, "status": status, "idempotent": True})
+                self.assertEqual(self.resume().status_code, 409)
 
     def test_finalize_can_retry_after_prize_update_fails(self):
         with patch("events.views.refresh_prizes", side_effect=RuntimeError("prize update failed")):

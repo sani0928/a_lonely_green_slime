@@ -12,6 +12,7 @@ import { getLocale, t } from "../i18n.js";
 
 const reconnectWindowMs = 30_000;
 const connectAttemptMs = 5_000;
+const saveWaitMs = 5 * 60_000;
 
 /** Renders validated server snapshots with the exact regular GameScene UI. */
 export default class EventGameScene extends GameScene {
@@ -29,6 +30,7 @@ export default class EventGameScene extends GameScene {
     this.reconnectDeadline = 0;
     this.reconnectTimer = null;
     this.reconnectRequest = null;
+    this.saveTimer = null;
     this.acceptsInput = false;
     this.leaving = false;
     this.hasServerSnapshot = false;
@@ -44,6 +46,7 @@ export default class EventGameScene extends GameScene {
     this.events.once("shutdown", () => {
       this.leaving = true;
       clearTimeout(this.reconnectTimer);
+      clearTimeout(this.saveTimer);
       this.reconnectRequest?.abort();
       this.socket?.close();
     });
@@ -73,9 +76,11 @@ export default class EventGameScene extends GameScene {
       }
       if (message.type === "ready" || message.type === "state") this.applyServerState(message.state);
       if (message.type === "saving") {
+        this.saveTimer ??= setTimeout(() => this.returnToMenu(t("event.saveFailed")), saveWaitMs);
         this.eventNoticeText.setText(t(message.status === "retrying" ? "event.retryingSave" : "event.saving"));
       }
       if (message.type === "finished") this.showResult(message.result);
+      if (message.type === "save_failed") this.returnToMenu(t("event.saveFailed"));
     };
     socket.onclose = ({ code }) => {
       clearTimeout(timer);
