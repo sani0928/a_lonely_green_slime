@@ -9,6 +9,10 @@ const config = {
   type: Phaser.AUTO,
   transparent: true,
   parent: "game-container",
+  loader: {
+    // Resolve shared assets from the site root, including on /ko/.
+    baseURL: "/",
+  },
   render: {
     antialias: false,
     pixelArt: true,

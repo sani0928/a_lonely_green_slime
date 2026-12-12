@@ -70,7 +70,8 @@ test("game preload queues phase 1 BGM only and defers phase 2/3 until create", (
   assert.ok(!queued.includes("bgm_game_phase3"));
   assert.ok(queued.includes("sfx_hit"));
   for (const file of loader.list) {
-    assert.ok(file.url.startsWith("/assets/"), `${file.url} should be root-relative`);
+    // main.js의 loader.baseURL("/")로 풀리도록 상대 경로여야 한다("/assets/..."면 "//assets/..."가 된다).
+    assert.match(file.url, /^assets\//, `${file.url} should be relative to the loader baseURL`);
     if (file.type === "audio") assert.match(file.url, /\.mp3$/);
   }
 
