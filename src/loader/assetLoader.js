@@ -1,6 +1,7 @@
 /** 게임 에셋 preload (스프라이트, 오디오, 런타임 텍스처) */
 import { USE_PIXEL_SPRITES } from "../config/constants.js";
 import { loadDeferredBgm, registerBgmSources } from "../systems/bgmSystem.js";
+import { installSafeSoundPlayback } from "../systems/soundGuard.js";
 import { attachLoadingScreen } from "./loadingScreen.js";
 
 // 상대 경로는 main.js의 loader.baseURL("/") 기준으로 풀려 /ko/에서도 같은 파일을 가리킨다.
@@ -56,6 +57,7 @@ export function preloadMenu(scene) {
     scene.load.audio(key, url);
   }
 
+  installSafeSoundPlayback(scene);
   // create()의 playSceneBgm이 곧바로 요청할 수 있도록 출처를 먼저 등록한다.
   registerBgmSources([MENU_BGM]);
   attachLoadingScreen(scene, { messageKey: "loading.menu", isOptionalFile: isBgmFile });
@@ -135,6 +137,7 @@ export function preloadGame(scene) {
   }
   scene.load.audio(GAME_BGM_PHASE1.key, GAME_BGM_PHASE1.url);
 
+  installSafeSoundPlayback(scene);
   // Phase1 BGM은 실패해도 진행하고, 재생할 때 bgmSystem이 다시 받는다.
   registerBgmSources([GAME_BGM_PHASE1, ...DEFERRED_GAME_BGM]);
   attachLoadingScreen(scene, { messageKey: "loading.game", isOptionalFile: isBgmFile });

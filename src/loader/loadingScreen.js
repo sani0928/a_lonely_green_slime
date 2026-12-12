@@ -77,7 +77,8 @@ function applyLocaleText(els, translate, messageKey) {
  * - 진행이 stallTimeoutMs 동안 멈추면 안내와 다시 시도(새로고침) 버튼을 보인다.
  * - 필수 파일이 실패하면 화면을 닫지 않고 실패 안내와 다시 시도 버튼을 보인다(없는 효과음을
  *   재생하면 Phaser가 예외를 던지므로 그대로 진행할 수 없다). isOptionalFile이 true인 파일
- *   (예: BGM, bgmSystem이 나중에 다시 받는다)은 실패해도 진행한다.
+ *   (예: BGM, bgmSystem이 나중에 다시 받는다)은 실패해도 진행한다. 로더가 완료해도 필수
+ *   오디오가 캐시에 없으면(디코딩 실패) 실패로 본다. 실패는 정체보다 우선하며 되돌아가지 않는다.
  * @param {Phaser.Scene} scene
  * @param {{
  *   messageKey?: string,
@@ -113,32 +114,52 @@ export function attachLoadingScreen(scene, options = {}) {
     els.retry.addEventListener("click", () => reload());
   }
 
+  // 필수 오디오: 로더가 "완료"해도 디코딩에 실패했거나(예: 200 응답의 HTML 본문) 캐시에
+  // 없으면 실패로 본다. Phaser는 이 경우 loaderror를 내지 않는다.
+  // Phaser.Structs.Set은 이터러블이 아니고 entries 배열을 가진다.
+  const queuedFiles = Array.isArray(loader.list.entries) ? loader.list.entries : [...loader.list];
+  const requiredAudioKeys = queuedFiles
+    .filter((file) => file && file.type === "audio" && !isOptionalFile(file))
+    .map((file) => file.key);
+
+  // 상태: "loading" → (진행 없음) "slow" → (진행 재개) "loading"
+  //       어느 상태에서든 필수 파일 실패 → "failed" (되돌아가지 않음)
+  let state = "loading";
   let stallTimer = null;
-  let requiredFailed = false;
+  const setState = (next) => {
+    if (state === "failed") return;
+    state = next;
+    if (next === "failed") showHint(els, translate("loading.failed"), translate("loading.retry"));
+    else if (next === "slow") showHint(els, translate("loading.slow"), translate("loading.retry"));
+    else showHint(els, "");
+  };
   const armStallTimer = () => {
     clearTimer(stallTimer);
-    stallTimer = setTimer(() => {
-      if (!requiredFailed) showHint(els, translate("loading.slow"), translate("loading.retry"));
-    }, stallTimeoutMs);
+    stallTimer = setTimer(() => setState("slow"), stallTimeoutMs);
+  };
+  const onActivity = () => {
+    if (state === "slow") setState("loading");
+    armStallTimer();
   };
 
   const onProgress = (value) => {
     render(els, toLoadingPercent(value));
-    armStallTimer();
+    onActivity();
   };
   // 큰 파일 하나를 받는 동안에도 바이트가 들어오면 멈춘 것으로 보지 않는다.
-  const onFileProgress = () => armStallTimer();
+  const onFileProgress = () => onActivity();
+  // 필수 파일 하나가 실패하면 나머지가 멈춰 있어도 바로 실패 안내와 다시 시도 버튼을 보인다.
   const onLoadError = (file) => {
     if (file && isOptionalFile(file)) return;
-    requiredFailed = true;
+    setState("failed");
   };
   const onStart = () => {
     if (!loader.totalToLoad) {
       hideLoadingScreen(doc);
       return;
     }
-    showHint(els, "");
     showLoadingScreen(els);
+    setState("loading");
     armStallTimer();
   };
   const onComplete = () => {
@@ -148,8 +169,11 @@ export function attachLoadingScreen(scene, options = {}) {
     loader.off("loaderror", onLoadError);
     loader.off("start", onStart);
     render(els, 100);
-    if (requiredFailed) {
-      showHint(els, translate("loading.failed"), translate("loading.retry"));
+    const audioCache = scene.cache?.audio;
+    if (audioCache && requiredAudioKeys.some((key) => !audioCache.exists(key))) {
+      setState("failed");
+    }
+    if (state === "failed") {
       // 로더가 끝나면 Phaser는 create로 넘어가므로, 화면 뒤에서 판이 흘러가지 않게 멈춘다.
       scene.events?.once?.("create", () => scene.scene?.pause?.());
       return;

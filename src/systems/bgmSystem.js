@@ -23,10 +23,19 @@ function decodeWithContext(scene, data) {
   });
 }
 
+/** Web Audio(사운드 매니저에 decodeAudioData가 있는 context)일 때만 fetch+디코딩 경로를 쓴다. */
+function sceneUsesWebAudio(scene) {
+  const context = scene?.sound?.context;
+  return !!(context && typeof context.decodeAudioData === "function");
+}
+
 const defaultLoadingDeps = {
   fetch: (...args) => globalThis.fetch(...args),
   decode: decodeWithContext,
+  usesWebAudio: sceneUsesWebAudio,
   idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
+  /** HTML5 Audio(Phaser 로더) 경로는 바이트 단위 진행을 알 수 없어 전체 시간으로 끊는다. */
+  loaderTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS * 3,
   setTimeout: (...args) => globalThis.setTimeout(...args),
   clearTimeout: (...args) => globalThis.clearTimeout(...args),
 };
@@ -387,6 +396,40 @@ function fetchArrayBuffer(url) {
 }
 
 /**
+ * HTML5 Audio(audio.disableWebAudio 등)일 때: 캐시 형식이 Web Audio와 달라 직접 디코딩할 수
+ * 없으므로 씬의 Phaser 로더로 받는다. 로더가 이미 다른 파일을 받는 중이면 그 배치에 합류한다.
+ * 씬이 종료되거나 loaderTimeoutMs가 지나면 false로 끝낸다(진행 중 기록이 영원히 남지 않게).
+ */
+function loadWithPhaserLoader(scene, key, url) {
+  const loader = scene?.load;
+  if (!loader || typeof loader.audio !== "function") return Promise.resolve(false);
+  const deps = loadingDeps;
+  return new Promise((resolve) => {
+    let timer = null;
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      deps.clearTimeout(timer);
+      loader.off("complete", onComplete);
+      scene.events?.off?.("shutdown", onShutdown);
+      resolve(ok);
+    };
+    const onComplete = () => {
+      if (isBgmLoaded(scene, key)) finish(true);
+      // 다른 배치의 complete일 수 있다. 이 곡이 실패했으면 큐에도 없으므로 끝낸다.
+      else if (!loader.list || loader.list.size === 0) finish(false);
+    };
+    const onShutdown = () => finish(false);
+    timer = deps.setTimeout(() => finish(false), deps.loaderTimeoutMs);
+    loader.on("complete", onComplete);
+    scene.events?.once?.("shutdown", onShutdown);
+    loader.audio(key, url);
+    loader.start();
+  });
+}
+
+/**
  * key의 BGM이 오디오 캐시에 들어오면 true, 실패·멈춤·출처 미등록이면 false로 끝난다.
  * 이미 캐시에 있으면 바로 true. 같은 key의 요청이 진행 중이면 그 요청을 함께 기다린다.
  */
@@ -398,12 +441,15 @@ export function ensureBgmLoaded(scene, key) {
 
   const cache = scene.cache.audio;
   const deps = loadingDeps;
-  const load = fetchArrayBuffer(resolveBgmUrl(scene, url))
-    .then((data) => deps.decode(scene, data))
-    .then((audioBuffer) => {
-      if (!cache.exists(key)) cache.add(key, audioBuffer);
-      return true;
-    })
+  const request = deps.usesWebAudio(scene)
+    ? fetchArrayBuffer(resolveBgmUrl(scene, url))
+        .then((data) => deps.decode(scene, data))
+        .then((audioBuffer) => {
+          if (!cache.exists(key)) cache.add(key, audioBuffer);
+          return true;
+        })
+    : loadWithPhaserLoader(scene, key, url);
+  const load = request
     .catch((err) => {
       console.warn(`[bgm] ${key} not loaded; continuing without it`, err);
       return false;

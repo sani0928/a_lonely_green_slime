@@ -37,6 +37,7 @@ beforeEach(() => {
   timers = createManualTimers();
   configureBgmLoading({
     fetch: net.fetch,
+    usesWebAudio: () => true,
     decode: async () => ({ decoded: true }),
     idleTimeoutMs: IDLE_MS,
     setTimeout: timers.setTimeout,
@@ -219,4 +220,50 @@ test("a late BGM does not start in a scene that has shut down", async () => {
   net.respond(PHASE2.url);
   await flush();
   assert.deepEqual(playing(), []);
+});
+
+test("with HTML5 Audio (no Web Audio) deferred BGM goes through the Phaser loader instead of fetch", async () => {
+  configureBgmLoading({ usesWebAudio: () => false });
+  const { scene, loader, playing } = startRun(createAudioCache(["bgm_game_phase1"]));
+  assert.equal(net.requests.length, 0);
+  assert.deepEqual(loader.queuedKeys(), ["bgm_game_phase2"]);
+
+  switchSceneBgm(scene, "bgm_game_phase2", 0);
+  assert.deepEqual(loader.queuedKeys(), ["bgm_game_phase2"]); // 같은 키는 한 번만 큐에 들어간다
+
+  loader.finish();
+  await flush();
+  assert.ok(isBgmLoaded(scene, "bgm_game_phase2"));
+  assert.deepEqual(playing(), ["bgm_game_phase2"]);
+  assert.deepEqual(loader.queuedKeys(), ["bgm_game_phase3"]);
+  assert.equal(net.requests.length, 0);
+});
+
+test("with HTML5 Audio a failed loader download is skipped and can be retried later", async () => {
+  configureBgmLoading({ usesWebAudio: () => false });
+  const { scene, loader, playing } = startRun(createAudioCache(["bgm_game_phase1"]));
+  loader.finish({ failKeys: ["bgm_game_phase2"] });
+  await flush();
+  assert.deepEqual(loader.queuedKeys(), ["bgm_game_phase3"]);
+
+  switchSceneBgm(scene, "bgm_game_phase2", 0);
+  loader.finish();
+  await flush();
+  assert.deepEqual(playing(), ["bgm_game_phase2"]);
+});
+
+test("with HTML5 Audio a scene shutdown or a stuck loader does not leave the load pending forever", async () => {
+  configureBgmLoading({ usesWebAudio: () => false, loaderTimeoutMs: 5000 });
+  const audioCache = createAudioCache(["bgm_game_phase1"]);
+  const run1 = startRun(audioCache);
+  run1.scene.events.emit("shutdown");
+  await flush();
+
+  // 다음 판은 진행 중 기록에 막히지 않고 새로 요청한다. 이번에는 로더가 멈춘다.
+  const run2 = startRun(audioCache);
+  await flush();
+  assert.deepEqual(run2.loader.queuedKeys(), ["bgm_game_phase2"]);
+  timers.advance(5000);
+  await flush();
+  assert.deepEqual(run2.loader.queuedKeys(), ["bgm_game_phase2", "bgm_game_phase3"]);
 });

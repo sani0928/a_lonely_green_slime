@@ -27,6 +27,7 @@ beforeEach(() => {
   const bgmTimers = createManualTimers();
   configureBgmLoading({
     fetch: net.fetch,
+    usesWebAudio: () => true,
     decode: async () => ({}),
     setTimeout: bgmTimers.setTimeout,
     clearTimeout: bgmTimers.clearTimeout,
@@ -185,4 +186,57 @@ test("menu preload fetches the menu BGM after create instead of blocking on it",
   scene.events.emit("create");
   await flush();
   assert.equal(net.callsFor("mainmenu_bgm.mp3"), 1);
+});
+
+test("a required sound that 'loads' but is not decodable (e.g. an HTML fallback page) is treated as a failure", () => {
+  const { scene, loader, els } = attachWithTwoFiles({ isOptionalFile: (f) => f.key.startsWith("bgm_") });
+  loader.start();
+  // Phaser는 디코딩 실패에 loaderror를 내지 않고 complete한다. 캐시에만 없다.
+  loader.finish({ failKeys: ["a"] });
+
+  assert.equal(isHidden(els), false);
+  assert.equal(els["loading-hint"].textContent, "loading.failed");
+  assert.equal(isHidden(els, "loading-retry"), false);
+  scene.events.emit("create");
+  assert.equal(scene.scene.paused, true);
+});
+
+test("a required failure plus another stalled file shows the retry right away and keeps it", () => {
+  const { loader, els, timers } = attachWithTwoFiles({ isOptionalFile: (f) => f.key.startsWith("bgm_") });
+  loader.start();
+  loader.emit("loaderror", { key: "a", type: "audio" }); // sfx_hit 연결 실패
+  assert.equal(els["loading-hint"].textContent, "loading.failed");
+  assert.equal(isHidden(els, "loading-retry"), false);
+
+  // 다른 파일(sfx_heal)은 응답이 멈춰 complete가 오지 않는다.
+  timers.advance(STALL_MS * 3);
+  loader.emit("fileprogress");
+  timers.advance(STALL_MS * 3);
+  assert.equal(els["loading-hint"].textContent, "loading.failed");
+  assert.equal(isHidden(els, "loading-retry"), false);
+  assert.equal(isHidden(els), false);
+});
+
+test("the slow hint goes away again when progress resumes", () => {
+  const { loader, els, timers } = attachWithTwoFiles();
+  loader.start();
+  timers.advance(STALL_MS);
+  assert.equal(isHidden(els, "loading-hint"), false);
+  loader.emit("progress", 0.5);
+  assert.equal(isHidden(els, "loading-hint"), true);
+  assert.equal(isHidden(els, "loading-retry"), true);
+});
+
+test("works with Phaser's non-iterable loader list (Phaser.Structs.Set)", () => {
+  const { scene, loader } = createFakeScene();
+  const { doc, els } = createFakeLoadingDocument();
+  loader.audio("sfx_hit", "/hit.mp3");
+  const native = loader.list;
+  loader.list = { entries: [...native], size: native.size }; // Symbol.iterator 없음
+  assert.doesNotThrow(() => attachLoadingScreen(scene, { doc, translate: identity }));
+  loader.list = native;
+
+  loader.start();
+  loader.finish({ failKeys: ["sfx_hit"] });
+  assert.equal(els["loading-hint"].textContent, "loading.failed");
 });
