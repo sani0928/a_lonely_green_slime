@@ -10,6 +10,7 @@ import { showGuideOverlay } from "../ui/guideOverlay.js";
 import { showLeaderboardOverlay } from "../ui/leaderboardOverlay.js";
 import { showNicknameOverlay } from "../ui/nicknameOverlay.js";
 import { showEventOverlay } from "../ui/eventOverlay.js";
+import { preloadMenu } from "../loader/assetLoader.js";
 import {
   applyBgmEnabled,
   getBgmEnabled,
@@ -100,18 +101,7 @@ export default class MainMenuScene extends Phaser.Scene {
   }
 
   preload() {
-    if (USE_PIXEL_SPRITES) {
-      this.load.spritesheet(
-        "entities",
-        "assets/sprites/player_and_monsters.png",
-        { frameWidth: 128, frameHeight: 128 }
-      );
-    }
-    this.load.audio("sfx_attack_1", "assets/audio/attack1.wav");
-    this.load.audio("sfx_attack_2", "assets/audio/attack2.wav");
-    this.load.audio("sfx_attack_3", "assets/audio/attack3.wav");
-    this.load.audio("sfx_play", "assets/audio/play.wav");
-    this.load.audio("bgm_menu", "assets/audio/mainmenu_bgm.mp3");
+    preloadMenu(this);
   }
 
   create() {

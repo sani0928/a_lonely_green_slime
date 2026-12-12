@@ -242,5 +242,10 @@
   },
   "bossAlert": {
     "spawn": "Something huge has appeared!!"
+  },
+  "loading": {
+    "default": "Loading...",
+    "menu": "Waking up the slime...",
+    "game": "Preparing the arena..."
   }
 }
