@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Vite build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - run: npm run test:assets
+
+  event-server:
+    name: Event server tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 1s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - name: Build the Railway event server image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: event-server/Dockerfile
+          load: true
+          tags: slime-event-server:ci
+          cache-from: type=gha,scope=event-server
+          cache-to: type=gha,scope=event-server,mode=max,ignore-error=true
+      - name: Run tests inside the deployment image
+        run: docker run --rm slime-event-server:ci npm test
+      - name: Start the deployment image and check /health
+        shell: bash
+        env:
+          EVENT_REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports['6379'] }}
+          EVENT_FINALIZE_URL: http://127.0.0.1:8000/api/events/internal/finalize/
+          EVENT_INTERNAL_SECRET: ci-local-only
+          PORT: '8081'
+        run: |
+          docker run --detach --name slime-event-server --network host \
+            -e EVENT_REDIS_URL -e EVENT_FINALIZE_URL -e EVENT_INTERNAL_SECRET -e PORT \
+            slime-event-server:ci
+          trap 'docker rm -f slime-event-server >/dev/null' EXIT
+          if ! curl -fsS --retry 8 --retry-connrefused --retry-delay 1 --max-time 3 \
+            "http://127.0.0.1:$PORT/health" | jq -e '.ok == true'; then
+            docker logs slime-event-server
+            exit 1
+          fi
+
+  django:
+    name: Django checks and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: python -m pip install -r requirements.txt
+      - run: python manage.py check
+      - run: python manage.py test
