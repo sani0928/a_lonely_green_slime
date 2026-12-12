@@ -62,7 +62,9 @@ export function createFakeScene({ loaded = [], audioCache = createAudioCache(loa
     totalToLoad: 0,
     starts: 0,
     audio(key, url) {
-      if (!cacheKeys.has(key)) this.list.add({ type: "audio", key, url });
+      // Phaser처럼 캐시에 있거나 이미 큐에 있는 key는 다시 넣지 않는다.
+      if (cacheKeys.has(key) || [...this.list].some((f) => f.key === key)) return;
+      this.list.add({ type: "audio", key, url });
     },
     spritesheet(key, url) {
       this.list.add({ type: "spritesheet", key, url });
@@ -81,15 +83,33 @@ export function createFakeScene({ loaded = [], audioCache = createAudioCache(loa
       this.totalToLoad = this.list.size;
       this.emit("start", this);
     },
-    /** 큐에 있는 파일을 모두 끝낸다. failKeys에 든 키는 실패 처리. */
+    /** 큐에 있는 파일을 모두 끝낸다. failKeys에 든 키는 디코딩 실패처럼 이벤트 없이 캐시에서 빠진다. */
     finish({ failKeys = [] } = {}) {
       const files = [...this.list];
       this.list.clear();
       files.forEach((file, i) => {
-        if (file.type === "audio" && !failKeys.includes(file.key)) cacheKeys.add(file.key);
+        if (file.type === "audio" && !failKeys.includes(file.key)) {
+          cacheKeys.add(file.key);
+          this.emit(`filecomplete-audio-${file.key}`, file.key, "audio");
+        }
         this.emit("progress", (i + 1) / files.length);
       });
       this.emit("complete", this);
+    },
+    /** 배치 안의 파일 하나만 끝낸다(다른 파일은 계속 받는 중, complete 없음). */
+    completeFile(key) {
+      const file = [...this.list].find((f) => f.key === key);
+      if (!file) throw new Error(`${key} is not queued`);
+      this.list.delete(file);
+      cacheKeys.add(key);
+      this.emit(`filecomplete-audio-${key}`, key, "audio");
+    },
+    /** 배치 안의 파일 하나를 연결 실패로 끝낸다. */
+    failFile(key) {
+      const file = [...this.list].find((f) => f.key === key);
+      if (!file) throw new Error(`${key} is not queued`);
+      this.list.delete(file);
+      this.emit("loaderror", file);
     },
   });
 

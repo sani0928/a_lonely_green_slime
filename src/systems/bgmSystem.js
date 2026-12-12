@@ -306,7 +306,15 @@ function requestPendingBgm(scene, key) {
   const pending = { key, generation: bgm.generation };
   bgm.pending = pending;
   ensureBgmLoaded(scene, key).then((loaded) => {
-    if (!loaded || bgm.pending !== pending || bgm.generation !== pending.generation) return;
+    if (bgm.pending !== pending || bgm.generation !== pending.generation) return;
+    if (!loaded) {
+      // HTML5 Audio 경로에서 제한 시간이 지났지만 파일은 아직 로더에 남아 있으면(늦은 응답),
+      // 같은 판·같은 페이즈인 동안 계속 기다린다. 받는 중인 파일은 다시 요청되지 않는다.
+      if (!loadingDeps.usesWebAudio(scene) && scene.load && loaderHasFile(scene.load, key)) {
+        requestPendingBgm(scene, key);
+      }
+      return;
+    }
     if (bgm.currentKey !== key || !getBgmEnabled()) return;
     if (scene.sys && typeof scene.sys.isActive === "function" && !scene.sys.isActive()) return;
     bgm.pending = null;
@@ -404,6 +412,7 @@ function loadWithPhaserLoader(scene, key, url) {
   const loader = scene?.load;
   if (!loader || typeof loader.audio !== "function") return Promise.resolve(false);
   const deps = loadingDeps;
+  const keyEvent = `filecomplete-audio-${key}`;
   return new Promise((resolve) => {
     let timer = null;
     let settled = false;
@@ -411,22 +420,44 @@ function loadWithPhaserLoader(scene, key, url) {
       if (settled) return;
       settled = true;
       deps.clearTimeout(timer);
-      loader.off("complete", onComplete);
+      loader.off(keyEvent, onKeyComplete);
+      loader.off("loaderror", onLoadError);
+      loader.off("complete", onBatchComplete);
       scene.events?.off?.("shutdown", onShutdown);
       resolve(ok);
     };
-    const onComplete = () => {
+    // 트랙별 완료: 같은 배치의 다른 곡이 늦어도 이 곡이 캐시에 들어오면 바로 끝난다.
+    const onKeyComplete = () => finish(isBgmLoaded(scene, key));
+    const onLoadError = (file) => {
+      if (file && file.key === key) finish(false);
+    };
+    // 디코딩 실패는 키 이벤트도 loaderror도 없다. 배치가 끝났는데 캐시에도 큐에도 없으면 실패.
+    const onBatchComplete = () => {
       if (isBgmLoaded(scene, key)) finish(true);
-      // 다른 배치의 complete일 수 있다. 이 곡이 실패했으면 큐에도 없으므로 끝낸다.
-      else if (!loader.list || loader.list.size === 0) finish(false);
+      else if (!loaderHasFile(loader, key)) finish(false);
     };
     const onShutdown = () => finish(false);
     timer = deps.setTimeout(() => finish(false), deps.loaderTimeoutMs);
-    loader.on("complete", onComplete);
+    loader.on(keyEvent, onKeyComplete);
+    loader.on("loaderror", onLoadError);
+    loader.on("complete", onBatchComplete);
     scene.events?.once?.("shutdown", onShutdown);
+    // 같은 key가 이미 큐에 있거나 받는 중이면 Phaser가 중복 추가하지 않고, 위 키 이벤트로 함께 끝난다.
     loader.audio(key, url);
     loader.start();
   });
+}
+
+function setEntries(set) {
+  if (!set) return [];
+  return Array.isArray(set.entries) ? set.entries : [...set];
+}
+
+/** Phaser 로더가 key 파일을 아직 큐에 두었거나 받는 중인지(Phaser.Structs.Set은 이터러블이 아니다). */
+function loaderHasFile(loader, key) {
+  return [loader.list, loader.inflight, loader.queue].some((set) =>
+    setEntries(set).some((file) => file && file.key === key)
+  );
 }
 
 /**

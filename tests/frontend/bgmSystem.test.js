@@ -267,3 +267,72 @@ test("with HTML5 Audio a scene shutdown or a stuck loader does not leave the loa
   await flush();
   assert.deepEqual(run2.loader.queuedKeys(), ["bgm_game_phase2", "bgm_game_phase3"]);
 });
+
+test("with HTML5 Audio, entering phase 3 while phase 2 is still loading plays phase 3 as soon as it arrives", async () => {
+  configureBgmLoading({ usesWebAudio: () => false, loaderTimeoutMs: 5000 });
+  const { scene, loader, playing } = startRun(createAudioCache(["bgm_game_phase1"]));
+  switchSceneBgm(scene, "bgm_game_phase2", 0); // Phase 2 응답이 늦는다
+  switchSceneBgm(scene, "bgm_game_phase3", 0);
+  assert.deepEqual(loader.queuedKeys(), ["bgm_game_phase2", "bgm_game_phase3"]);
+
+  loader.completeFile("bgm_game_phase3"); // 같은 배치의 Phase 2는 아직 받는 중
+  await flush();
+  assert.deepEqual(playing(), ["bgm_game_phase3"]);
+
+  // 제한 시간이 지난 뒤 Phase 2가 끝나도 Phase 3를 끊거나 Phase 2를 틀지 않는다.
+  timers.advance(5000);
+  await flush();
+  loader.finish();
+  await flush();
+  assert.ok(isBgmLoaded(scene, "bgm_game_phase2"));
+  assert.deepEqual(playing(), ["bgm_game_phase3"]);
+});
+
+test("with HTML5 Audio, a phase 3 track already cached plays right away while phase 2 is stuck", async () => {
+  configureBgmLoading({ usesWebAudio: () => false, loaderTimeoutMs: 5000 });
+  const { scene, loader, playing } = startRun(createAudioCache(["bgm_game_phase1", "bgm_game_phase3"]));
+  switchSceneBgm(scene, "bgm_game_phase2", 0);
+  switchSceneBgm(scene, "bgm_game_phase3", 0);
+  assert.deepEqual(playing(), ["bgm_game_phase3"]);
+  assert.deepEqual(loader.queuedKeys(), ["bgm_game_phase2"]);
+});
+
+test("with HTML5 Audio, the current phase track still plays when it arrives after the time limit", async () => {
+  configureBgmLoading({ usesWebAudio: () => false, loaderTimeoutMs: 5000 });
+  const { scene, loader, playing } = startRun(createAudioCache(["bgm_game_phase1"]));
+  switchSceneBgm(scene, "bgm_game_phase2", 0);
+  timers.advance(5000);
+  await flush();
+  timers.advance(5000);
+  await flush();
+  assert.deepEqual(loader.queuedKeys().filter((k) => k === "bgm_game_phase2"), ["bgm_game_phase2"]);
+
+  loader.completeFile("bgm_game_phase2");
+  await flush();
+  assert.deepEqual(playing(), ["bgm_game_phase2"]);
+});
+
+test("with HTML5 Audio, a late track does not play after game over", async () => {
+  configureBgmLoading({ usesWebAudio: () => false, loaderTimeoutMs: 5000 });
+  const { scene, loader, playing } = startRun(createAudioCache(["bgm_game_phase1"]));
+  switchSceneBgm(scene, "bgm_game_phase2", 0);
+  timers.advance(5000);
+  await flush();
+  stopSceneBgm(scene, 250); // 게임오버
+  loader.completeFile("bgm_game_phase2");
+  await flush();
+  assert.deepEqual(playing(), []);
+});
+
+test("with HTML5 Audio, a connection error for one track does not hold up the others", async () => {
+  configureBgmLoading({ usesWebAudio: () => false, loaderTimeoutMs: 5000 });
+  const { scene, loader, playing } = startRun(createAudioCache(["bgm_game_phase1"]));
+  loader.failFile("bgm_game_phase2");
+  await flush();
+  assert.deepEqual(loader.queuedKeys(), ["bgm_game_phase3"]);
+
+  switchSceneBgm(scene, "bgm_game_phase3", 0);
+  loader.completeFile("bgm_game_phase3");
+  await flush();
+  assert.deepEqual(playing(), ["bgm_game_phase3"]);
+});
