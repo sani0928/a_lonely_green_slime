@@ -23,7 +23,8 @@ async function request(path, options = {}) {
   return data;
 }
 
-export const getEventStatus = () => request("/api/events/current/", { method: "GET" });
+export const getGoogleSession = (signal) => request("/auth/me/", { method: "GET", cache: "no-store", signal });
+export const getEventStatus = (signal) => request("/api/events/current/", { method: "GET", cache: "no-store", signal });
 export const getEventLeaderboard = () => request("/api/events/leaderboard/", { method: "GET" });
 export const acceptEventConsent = () => request("/api/events/consent/", { method: "POST", body: "{}" });
 export const createEventEntry = () => request("/api/events/entry/", { method: "POST", body: "{}" });

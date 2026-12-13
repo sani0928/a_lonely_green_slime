@@ -1,4 +1,4 @@
-import { acceptEventConsent, completeEventSignup, createEventEntry, getEventLeaderboard, getEventStatus, googleEventLogin } from "../api/eventApi.js";
+import { acceptEventConsent, completeEventSignup, createEventEntry, getEventLeaderboard, googleEventLogin } from "../api/eventApi.js";
 import { getLocale, t } from "../i18n.js";
 
 let overlay;
@@ -58,7 +58,14 @@ export async function showEventOverlay(scene) {
   const consent = el.querySelector("#event-consent");
   let activeRunId = null;
   applyTranslations(el);
-  const close = () => { el.classList.remove("visible"); el.setAttribute("aria-hidden", "true"); scene?.enableMenuButtons?.(); };
+  const session = scene.menuSession;
+  const close = () => {
+    el.classList.remove("visible");
+    el.setAttribute("aria-hidden", "true");
+    el.inert = true;
+    session.closeEvent();
+    scene.enableMenuButtons();
+  };
   el.querySelector(".guide-overlay-backdrop").onclick = close;
   closeBtn.onclick = close;
   loginBtn.onclick = () => googleEventLogin();
@@ -77,20 +84,29 @@ export async function showEventOverlay(scene) {
       const entry = await createEventEntry();
       close();
       scene?.startEventGame?.(entry);
-    } catch (error) { statusText.textContent = t("event.requestFailed"); }
+    } catch (error) {
+      if (error.status === 401 || error.status === 403) session.refresh();
+      statusText.textContent = t("event.requestFailed");
+    }
   };
   scene?.disableMenuButtons?.();
   el.classList.add("visible");
+  el.inert = false;
   el.setAttribute("aria-hidden", "false");
-  try {
-    const [status, leaderboard] = await Promise.all([getEventStatus(), getEventLeaderboard()]);
+  session.openEvent(el.querySelector("#event-title"), (status) => {
+    if (!status) {
+      activeRunId = null;
+      signupRow.hidden = consentRow.hidden = loginBtn.hidden = playBtn.hidden = true;
+      statusText.textContent = status === null ? t("event.requestFailed") : "";
+      return;
+    }
     activeRunId = status.active_run_id;
     const entryClosed = status.status === "open" && Date.now() > Date.parse(status.entry_closes_at);
     const canEnter = status.status === "open" && !entryClosed;
-    rows(el.querySelector("#event-high-score-list"), leaderboard.high_score);
-    rows(el.querySelector("#event-aggregate-list"), leaderboard.aggregate);
     signupRow.hidden = !status.signup_required;
+    if (signupRow.hidden) signupInput.value = "";
     consentRow.hidden = !status.authenticated || status.signup_required || !canEnter || Boolean(activeRunId) || !status.authoritative_ready;
+    if (consentRow.hidden) consent.checked = false;
     loginBtn.hidden = status.authenticated || status.signup_required;
     playBtn.hidden = !status.authenticated || status.signup_required || (!canEnter && !activeRunId) || !status.authoritative_ready;
     playBtn.textContent = t(activeRunId ? "event.resume" : "event.enter");
@@ -103,9 +119,19 @@ export async function showEventOverlay(scene) {
       const endsAt = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(status.ends_at));
       statusText.textContent = t("event.endsAt", { endsAt });
     }
-  } catch (error) {
-    statusText.textContent = t("event.requestFailed");
-    loginBtn.hidden = true;
-    playBtn.hidden = true;
+  });
+
+  // A leaderboard failure must not suppress a verified sign-in or signup form.
+  const high = el.querySelector("#event-high-score-list");
+  const aggregate = el.querySelector("#event-aggregate-list");
+  high.replaceChildren();
+  aggregate.replaceChildren();
+  try {
+    const leaderboard = await getEventLeaderboard();
+    if (closeBtn.onclick !== close) return;
+    rows(high, leaderboard.high_score);
+    rows(aggregate, leaderboard.aggregate);
+  } catch {
+    if (closeBtn.onclick === close) high.textContent = aggregate.textContent = t("event.requestFailed");
   }
 }

@@ -10,8 +10,9 @@ import { showGuideOverlay } from "../ui/guideOverlay.js";
 import { showLeaderboardOverlay } from "../ui/leaderboardOverlay.js";
 import { showNicknameOverlay } from "../ui/nicknameOverlay.js";
 import { showEventOverlay } from "../ui/eventOverlay.js";
+import { mountMenuSession } from "../ui/menuSession.js";
 import { preloadMenu } from "../loader/assetLoader.js";
-import { getStoredEventRun } from "../api/eventApi.js";
+import { getEventStatus, getGoogleSession, getStoredEventRun } from "../api/eventApi.js";
 import {
   applyBgmEnabled,
   getBgmEnabled,
@@ -159,28 +160,11 @@ export default class MainMenuScene extends Phaser.Scene {
     this.bindBgmGestureUnlock();
 
     // Main menu buttons.
-    const btnW = 200;
-    const btnH = 44;
-    const btnGap = 10;
-    const startX = (width - btnW) / 2;
-    const startY = Math.floor(height * 0.4);
-    const rankingY = startY + btnH + btnGap;
-    const setY = rankingY + btnH + btnGap;
-    const guideY = setY + btnH + btnGap;
-    const eventY = guideY + btnH + btnGap;
+    const { btnW, btnH, x: startX, startY, rankingY, setY, guideY, eventY } = this.getMenuLayout();
 
     // Start button opens the nickname overlay first.
     const startBg = this.add.graphics().setDepth(2);
     this.menuBtn = {
-      startX,
-      startY,
-      rankingY,
-      setX: (width - btnW) / 2,
-      setY,
-      guideY,
-      eventY,
-      btnW,
-      btnH,
       startBg: null,
       rankingBg: null,
       setBg: null,
@@ -258,9 +242,8 @@ export default class MainMenuScene extends Phaser.Scene {
     this.menuBtn.rankingBg = rankingBg;
 
     // Settings button.
-    const setX = this.menuBtn.setX;
     const setBg = this.add.graphics().setDepth(2);
-    drawPixelButton(setBg, setX, setY, btnW, btnH, PIXEL.btnSubFill, PIXEL.btnSubHighlight, PIXEL.borderDark, 2);
+    drawPixelButton(setBg, startX, setY, btnW, btnH, PIXEL.btnSubFill, PIXEL.btnSubHighlight, PIXEL.borderDark, 2);
     this.settingsText = this.add
       .text(width / 2, setY + btnH / 2, t("menu.settings"), {
         fontFamily: "Mulmaru",
@@ -390,11 +373,14 @@ export default class MainMenuScene extends Phaser.Scene {
     this.scale.on("resize", this.handleResize, this);
     this.handleResize();
 
+    this.menuSession = mountMenuSession(getGoogleSession, getEventStatus);
     this.events.once("shutdown", () => {
+      this.menuSession.dispose();
       this.scale.off("resize", this.handleResize, this);
       stopSceneBgm(this, 0);
     });
     this.events.once("destroy", () => {
+      this.menuSession.dispose();
       this.scale.off("resize", this.handleResize, this);
       stopSceneBgm(this, 0);
     });
@@ -406,6 +392,8 @@ export default class MainMenuScene extends Phaser.Scene {
     } else if (new URLSearchParams(window.location.search).get("event_signup") === "1") {
       window.history.replaceState({}, "", `${window.location.pathname}${window.location.hash}`);
       this.time.delayedCall(0, () => showEventOverlay(this));
+    } else {
+      this.menuSession.refresh();
     }
   }
 
@@ -413,10 +401,11 @@ export default class MainMenuScene extends Phaser.Scene {
     const width = this.scale ? this.scale.width : this.cameras.main.width;
     const height = this.scale ? this.scale.height : this.cameras.main.height;
     const btnW = 200;
-    const btnH = 44;
-    const btnGap = 10;
+    const btnH = height < 440 ? 36 : 44;
+    const btnGap = height < 440 ? 6 : 10;
     const x = (width - btnW) / 2;
-    const startY = Math.floor(height * 0.4);
+    const bottomSpace = width < 460 ? 56 : 14; // Leave room for the BGM toggle.
+    const startY = Math.max(80, Math.min(Math.floor(height * 0.4), height - 5 * btnH - 4 * btnGap - bottomSpace));
     const rankingY = startY + btnH + btnGap;
     const setY = rankingY + btnH + btnGap;
     const guideY = setY + btnH + btnGap;
@@ -484,7 +473,11 @@ export default class MainMenuScene extends Phaser.Scene {
 
     this.redrawScanlines(width, height);
     if (this.titleText) {
-      this.titleText.setPosition(width / 2, Math.floor(height * 0.22));
+      const scale = Math.min(1, (width - 24) / this.titleText.width, (startY - 54) / this.titleText.height);
+      this.titleText.setScale(Math.max(0.1, scale));
+      const halfTitle = this.titleText.displayHeight / 2;
+      const titleY = Phaser.Math.Clamp(Math.floor(height * 0.22), 44 + halfTitle, startY - halfTitle - 10);
+      this.titleText.setPosition(width / 2, titleY);
     }
     if (this.menuBgmToggleText) {
       this.menuBgmToggleText.setPosition(width - 14, height - 14);
@@ -768,26 +761,8 @@ export default class MainMenuScene extends Phaser.Scene {
       });
     }
     // Reset hover styles because pointerout may not fire while overlays are open.
-    const m = this.menuBtn;
-    if (m?.startBg) {
-      m.startBg.clear();
-      drawPixelButton(m.startBg, m.startX, m.startY, m.btnW, m.btnH, PIXEL.btnStartFill, PIXEL.btnStartHighlight, PIXEL.borderDark, 3);
-    }
-    if (m?.rankingBg) {
-      m.rankingBg.clear();
-      drawPixelButton(m.rankingBg, m.setX, m.rankingY, m.btnW, m.btnH, PIXEL.btnSubFill, PIXEL.btnSubHighlight, PIXEL.borderDark, 2);
-    }
-    if (m?.setBg) {
-      m.setBg.clear();
-      drawPixelButton(m.setBg, m.setX, m.setY, m.btnW, m.btnH, PIXEL.btnSubFill, PIXEL.btnSubHighlight, PIXEL.borderDark, 2);
-    }
-    if (m?.guideBg) {
-      m.guideBg.clear();
-      drawPixelButton(m.guideBg, m.setX, m.guideY, m.btnW, m.btnH, PIXEL.btnSubFill, PIXEL.btnSubHighlight, PIXEL.borderDark, 2);
-    }
-    if (m?.eventBg) {
-      m.eventBg.clear();
-      drawPixelButton(m.eventBg, m.setX, m.eventY, m.btnW, m.btnH, 0x6b4f1d, 0xffc857, PIXEL.borderDark, 2);
+    for (const kind of ["start", "ranking", "settings", "guide", "event"]) {
+      this.drawMenuButtonState(kind, false);
     }
   }
 
