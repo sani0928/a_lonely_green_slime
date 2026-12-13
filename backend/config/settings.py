@@ -43,6 +43,7 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     "rest_framework",
     "corsheaders",
+    "players",
     "scores",
     "feedback",
     "playlogs",
@@ -137,6 +138,7 @@ SESSION_COOKIE_SECURE = not DEBUG
 CSRF_COOKIE_SECURE = not DEBUG
 SESSION_COOKIE_SAMESITE = os.environ.get("SESSION_COOKIE_SAMESITE", "Lax")
 CSRF_COOKIE_SAMESITE = os.environ.get("CSRF_COOKIE_SAMESITE", "Lax")
+CSRF_FAILURE_VIEW = "players.views.csrf_failure"
 
 # Railway terminates TLS before proxying requests to this service.
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
@@ -149,3 +151,29 @@ EVENT_INTERNAL_SECRET = os.environ.get("EVENT_INTERNAL_SECRET", "")
 EVENT_REDIS_URL = os.environ.get("EVENT_REDIS_URL", os.environ.get("REDIS_URL", ""))
 EVENT_GAME_WS_URL = os.environ.get("EVENT_GAME_WS_URL", "")
 EVENT_AUTHORITATIVE_CORE_READY = os.environ.get("EVENT_AUTHORITATIVE_CORE_READY", "0") == "1"
+
+SCORES_NEW_PATH_ENABLED = os.environ.get("SCORES_NEW_PATH_ENABLED", "0") == "1"
+
+CACHES = {
+    "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"},
+    "player_throttles": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+        "LOCATION": "player-throttles",
+    },
+}
+if EVENT_REDIS_URL:
+    CACHES["player_throttles"] = {
+        "BACKEND": "django.core.cache.backends.redis.RedisCache",
+        "LOCATION": EVENT_REDIS_URL,
+        "KEY_PREFIX": "als:ranking",
+    }
+
+REST_FRAMEWORK = {
+    # Trust forwarded addresses only when the deployment sets the proxy count.
+    "NUM_PROXIES": int(os.environ.get("NUM_PROXIES", "0")),
+    "DEFAULT_THROTTLE_RATES": {
+        "player_create": os.environ.get("PLAYER_CREATE_THROTTLE_RATE", "20/hour"),
+        "score_run_issue": os.environ.get("SCORE_RUN_ISSUE_THROTTLE_RATE", "6/minute"),
+        "score_run_submit": os.environ.get("SCORE_RUN_SUBMIT_THROTTLE_RATE", "6/minute"),
+    },
+}
