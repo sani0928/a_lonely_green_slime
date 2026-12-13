@@ -443,6 +443,7 @@ export function setupOverlayCallbacks(phaserGame) {
 
   window.showUpgradeOverlay = (choices, onSelect, overlayContext) => {
     if (!upgradeOverlay) {
+      if (overlayContext?.eventChoice) return;
       if (typeof onSelect === "function" && choices && choices.length > 0) {
         onSelect(choices[0]);
       }
@@ -456,6 +457,7 @@ export function setupOverlayCallbacks(phaserGame) {
       return;
     }
 
+    upgradeOverlay.classList.toggle("event-choice", !!overlayContext?.eventChoice);
     if (upgradeOptionsContainer) {
       upgradeOptionsContainer.innerHTML = "";
     }
@@ -557,7 +559,9 @@ export function setupOverlayCallbacks(phaserGame) {
     }
     if (upgradeSubtitle) {
       rarityClasses.forEach((cls) => upgradeSubtitle.classList.remove(cls));
-      if (headerChoice && Object.prototype.hasOwnProperty.call(headerChoice, "description")) {
+      if (ctx.eventChoice && ctx.legacy) {
+        upgradeSubtitle.textContent = t("event.chooseWhilePlaying");
+      } else if (headerChoice && Object.prototype.hasOwnProperty.call(headerChoice, "description")) {
         upgradeSubtitle.innerHTML = formatBold(headerChoice.description || "");
       } else {
         upgradeSubtitle.textContent = headerChoice
@@ -577,8 +581,8 @@ export function setupOverlayCallbacks(phaserGame) {
       btn.className = "primary-btn" + rarityCls + badgeDrawCls + (choice.disabled ? " disabled" : "");
       btn.textContent = choice.label || choice.id;
       btn.disabled = !!choice.disabled;
-      btn.onclick = () => {
-        if (choice.disabled) return;
+      btn.onclick = (event) => {
+        if (choice.disabled || (ctx.eventChoice && event.detail > 1)) return;
         handleChoice(choice);
       };
       btn.addEventListener("mouseenter", () => {
@@ -635,14 +639,20 @@ export function setupOverlayCallbacks(phaserGame) {
       }
     }
 
-    function handleChoice(choice) {
+    function closeUpgrade() {
       if (handled) return;
-      if (choice.disabled) return;
-      playUiSound("sfx_select", { volume: 0.8 });
       handled = true;
       upgradeOverlay.classList.remove("visible");
       hideUpgradeStatsBar();
       window.removeEventListener("keydown", handleKeyDown);
+      if (ctx.eventChoice) upgradeOptionsContainer?.replaceChildren();
+    }
+
+    function handleChoice(choice) {
+      if (handled || choice.disabled) return;
+      if (ctx.eventChoice && (scene.isPaused || scene.isCountdownRunning)) return;
+      playUiSound("sfx_select", { volume: 0.8 });
+      closeUpgrade();
       if (typeof onSelect === "function") {
         onSelect(choice);
       }
@@ -650,6 +660,7 @@ export function setupOverlayCallbacks(phaserGame) {
 
     const handleKeyDown = (event) => {
       if (!upgradeOverlay.classList.contains("visible")) return;
+      if (ctx.eventChoice && (scene.isPaused || scene.isCountdownRunning)) return;
       if (confirmReplaceEl && confirmReplaceEl.classList.contains("visible")) return;
       if (totalFocusables === 0) return;
 
@@ -692,6 +703,7 @@ export function setupOverlayCallbacks(phaserGame) {
         case " ": {
           event.preventDefault();
           event.stopPropagation();
+          if (ctx.eventChoice && event.repeat) break;
           const el = allFocusables[currentIndex];
           if (!el) break;
           if (isSlotCard(el)) {
@@ -728,7 +740,11 @@ export function setupOverlayCallbacks(phaserGame) {
     setSelection(initialIndex >= 0 ? initialIndex : 0);
     window.addEventListener("keydown", handleKeyDown);
 
-    if (scene && upgradeOverlayStatsBar && overlayStatsHp && overlayStatsCells && overlayStatsAttack && overlayStatsBadges) {
+    function refreshStats() {
+      if (!scene || !upgradeOverlayStatsBar || !overlayStatsHp || !overlayStatsCells || !overlayStatsAttack || !overlayStatsBadges) {
+        hideUpgradeStatsBar();
+        return;
+      }
       const stats = getDashboardStatsForOverlay(scene);
       overlayStatsHp.textContent = stats.hp;
       overlayStatsHp.style.color = stats.hpColor || "#ffab91";
@@ -737,12 +753,11 @@ export function setupOverlayCallbacks(phaserGame) {
       overlayStatsBadges.textContent = stats.badges;
       upgradeOverlayStatsBar.classList.add("visible");
       upgradeOverlayStatsBar.setAttribute("aria-hidden", "false");
-    } else if (upgradeOverlayStatsBar) {
-      upgradeOverlayStatsBar.classList.remove("visible");
-      upgradeOverlayStatsBar.setAttribute("aria-hidden", "true");
     }
 
+    refreshStats();
     upgradeOverlay.classList.add("visible");
+    return { close: closeUpgrade, refreshStats };
   };
 
   if (overlayMainBtn) {

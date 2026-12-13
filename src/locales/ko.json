@@ -248,6 +248,7 @@
     "requestFailed": "이벤트 정보를 불러오지 못했습니다. 다시 시도해 주세요.",
     "preparing": "기존 게임과 동일한 검증형 이벤트 플레이를 준비하고 있습니다.",
     "serverAuthoritative": "서버 확정 기록 이벤트",
+    "chooseWhilePlaying": "선택 중에도 게임은 계속됩니다.",
     "webSocketNotConfigured": "이벤트 서버 연결이 설정되지 않았습니다.",
     "finished": "이벤트가 종료되었습니다. 확정 점수: {{score}}",
     "saving": "이벤트 결과를 저장하고 있습니다...",

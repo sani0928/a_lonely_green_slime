@@ -308,6 +308,38 @@ async function resumeSocket(t, core, writerVersion) {
   return { redis, runId, socket, ready, states };
 }
 
+test("a restored v4 choice accepts legacy messages and a second pickup between snapshots", {
+  skip: redisUrl ? false : "Set EVENT_TEST_REDIS_URL to a test Redis database",
+  timeout: 20_000,
+}, async (t) => {
+  const core = new EventGameCore("two-fragments", null, 4);
+  for (let i = 0; i < 2; i++) {
+    core.items.push({ id: core.nextEntityId++, kind: "fragment", x: core.player.x, y: core.player.y });
+  }
+  core.tick();
+  const { redis, runId, socket, ready, states } = await resumeSocket(t, core, 4);
+  assert.deepEqual(ready.state.pendingChoice, ["cell_count", "attack", "hp"]);
+  assert.equal(ready.state.items.length, 1);
+  const choose = choice => socket.send(JSON.stringify({ type: "choice", choice }));
+  choose("cell_count");
+  const second = await waitFor(() => states.find(s => s.cells.activeCount > core.cells.activeCount));
+  assert.equal(second.cells.activeCount, core.cells.activeCount + 1);
+  assert.deepEqual(second.pendingChoice, ready.state.pendingChoice);
+  assert.equal(second.items.length, 0);
+  choose("attack");
+  const done = await waitFor(() => states.find(s => s.attackUpgradeCount === 1));
+  assert.equal(done.pendingChoice, null);
+  assert.ok(done.player.attack > core.player.attack);
+  const checkpoint = await waitFor(async () => {
+    const saved = JSON.parse(await redis.get(runKey(runId)));
+    const state = JSON.parse(gunzipSync(Buffer.from(saved.stateGzip, "base64")));
+    return state.attackUpgradeCount === 1 && state;
+  });
+  assert.equal(checkpoint.version, 4);
+  assert.equal(checkpoint.pendingChoice, null);
+  assert.equal(checkpoint.cells.activeCount, second.cells.activeCount);
+});
+
 test("a v4 returning cell resumes on a v3 writer and drops exactly one coin on the next tick", {
   skip: redisUrl ? false : "Set EVENT_TEST_REDIS_URL to a test Redis database",
   timeout: 20_000,
