@@ -8,13 +8,15 @@ from threading import Barrier, Event
 from unittest.mock import patch
 from uuid import uuid4
 
+from django.apps import apps
 from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import caches
 from django.core.exceptions import ImproperlyConfigured
-from django.core.management import call_command
+from django.core.management import call_command, CommandError
 from django.db import OperationalError, connection
+from django.db.migrations.executor import MigrationExecutor
 from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.utils import timezone as django_timezone
 
@@ -22,6 +24,7 @@ from players.authentication import CREDENTIAL_COOKIE, hash_secret
 from players.models import Player, PlayerCredential
 from playlogs.models import PlayLog
 
+from . import backfill
 from .models import Score, ScoreAttempt, ScoreRun
 from .services import MAX_SUBMISSION_BYTES, review_flagged_run, update_player_best
 from .views import ScoreRunIssueThrottle, ScoreRunSubmitThrottle
@@ -29,6 +32,163 @@ from .views import ScoreRunIssueThrottle, ScoreRunSubmitThrottle
 
 SCORES_URL = "/api/scores/"
 NOW = datetime(2026, 1, 31, 12, tzinfo=timezone.utc)
+
+
+class LegacyBackfillTests(TransactionTestCase):
+    previous = ("scores", "0005_player_run")
+    target = ("scores", "0006_backfill_legacy_players")
+    unchanged = "players_created=0 attempts_linked=0 bests_changed=0"
+
+    def migrate(self, target):
+        MigrationExecutor(connection).migrate([target])
+
+    def command(self, size=1):
+        return call_command("backfill_legacy_players", batch_size=size, stdout=StringIO())
+
+    def snapshot(self):
+        return (
+            list(Score.objects.order_by("pk").values_list(
+                "pk", "nickname", "score", "created_at", "last_played_at"
+            )),
+            list(ScoreAttempt.objects.order_by("pk").values_list(
+                "pk", "nickname", "score", "played_at", "status", "run_id"
+            )),
+        )
+
+    def test_initial_migration_catchup_and_exclusive_rerun(self):
+        self.migrate(self.previous)
+        self.addCleanup(self.migrate, self.target)
+        Score.objects.create(nickname="Mint", score=1)
+        old = Score.objects.create(nickname="Mint", score=2)
+        ScoreAttempt.objects.create(nickname="Mint", score=2, status="accepted")
+        initial = self.snapshot()
+        self.migrate(self.target)
+        self.assertEqual(self.snapshot(), initial)
+        owner = Player.objects.get(legacy_nickname="Mint", is_legacy=True, legacy_batch="0006")
+        self.assertEqual(ScoreAttempt.objects.get().player_id, owner.pk)
+        self.assertEqual(Score.objects.get(player=owner).pk, old.pk)
+        # A process from before 0005 does not know about player, status or run.
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO scores_scoreattempt (nickname, score, played_at) VALUES (%s, %s, %s)",
+                ["Mint", 3, NOW],
+            )
+        high = Score.objects.create(nickname="Mint", score=3)
+        final = self.snapshot()
+        self.assertEqual(self.command(), "players_created=0 attempts_linked=1 bests_changed=1")
+        self.assertEqual(ScoreAttempt.objects.filter(player=owner).count(), 2)
+        self.assertEqual(Score.objects.get(player=owner).pk, high.pk)
+        self.assertEqual(Score.objects.filter(player=None).count(), 2)
+        self.assertEqual(self.command(), self.unchanged)
+        self.assertEqual(self.snapshot(), final)
+        if connection.vendor == "postgresql":
+            self.assert_exclusive_rerun()
+
+    def assert_exclusive_rerun(self):
+        entered, release = Event(), Event()
+        original = backfill._legacy_player
+
+        def hold(*args):
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError("Waiting for competing backfill")
+            return original(*args)
+
+        def run():
+            try:
+                return self.command()
+            finally:
+                connection.close()
+
+        with patch.object(backfill, "_legacy_player", hold), ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(run)
+            try:
+                self.assertTrue(entered.wait(10))
+                with self.assertRaisesMessage(CommandError, "already running"):
+                    self.command()
+                with self.assertRaises(backfill.BackfillBusy):
+                    backfill.backfill(apps, connection.alias, automatic=True)
+                with self.assertRaises(backfill.BackfillBusy):
+                    backfill.reverse_backfill(apps, connection.alias)
+            finally:
+                release.set()
+            self.assertEqual(future.result(timeout=10), self.unchanged)
+
+    def test_reverse_reapply_leaves_modified_referenced_moved_and_new_records(self):
+        real = Player.objects.create(public_tag="REAL01", display_name="Mint")
+        credential, _ = create_device(real)
+        run = create_run(credential)
+        new = ScoreAttempt.objects.create(nickname="Mint", score=10, run=run, player=real, status="accepted")
+        best = Score.objects.create(nickname="Mint", score=10, player=real)
+        for name in ("Mint", "Banned", "Device", "Log", "Moved", "Other"):
+            ScoreAttempt.objects.create(nickname=name, score=2)
+            Score.objects.create(nickname=name, score=2)
+        other = Player.objects.create(
+            public_tag="OTHER1", is_legacy=True, legacy_nickname="Other", legacy_batch="other"
+        )
+        self.command()
+        legacy = {p.legacy_nickname: p for p in Player.objects.filter(is_legacy=True)}
+        banned = legacy["Banned"]
+        Player.objects.filter(pk=banned.pk).update(legacy_modified=True, is_banned=True)
+        device, _ = create_device(legacy["Device"])
+        log = PlayLog.objects.create(player=legacy["Log"], anonymous_id="old", run_id="old")
+        ScoreAttempt.objects.filter(nickname="Moved").update(player=real)
+        before = self.snapshot()
+        self.addCleanup(self.migrate, self.target)
+        self.migrate(self.previous)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(Player.objects.filter(pk__in=[legacy["Mint"].pk, legacy["Moved"].pk]).exists())
+        self.assertTrue(PlayerCredential.objects.filter(pk=device.pk, player=legacy["Device"]).exists())
+        self.assertTrue(PlayLog.objects.filter(pk=log.pk, player=legacy["Log"]).exists())
+        for retained in (banned, other):
+            self.assertTrue(Score.objects.filter(player=retained).exists())
+            self.assertTrue(ScoreAttempt.objects.filter(player=retained).exists())
+        self.assertEqual(Score.objects.filter(player=None).count(), 4)
+        self.assertEqual(ScoreAttempt.objects.filter(player=None).count(), 3)
+        self.migrate(self.target)
+        self.assertEqual(self.command(), self.unchanged)
+        self.assertEqual(self.snapshot(), before)
+        self.assertTrue(ScoreAttempt.objects.filter(pk=new.pk, player=real, run=run).exists())
+        self.assertTrue(ScoreAttempt.objects.filter(nickname="Moved", player=real).exists())
+        self.assertTrue(Score.objects.filter(pk=best.pk, player=real).exists())
+        self.assertEqual(Score.objects.get(player__legacy_nickname="Mint").score, 2)
+        self.assertFalse(ScoreAttempt.objects.filter(player=None).exists())
+
+    def test_exact_keys_ties_and_auto_names_during_legacy_writes(self):
+        real = Player.objects.create(public_tag="REAL01")
+        Score.objects.create(nickname="Player90", player=real, score=999)
+        ScoreAttempt.objects.create(nickname="mint", score=2)
+        ScoreAttempt.objects.create(nickname="Mint", score=2)
+        first = Score.objects.create(nickname="Player10", score=3)
+        self.command()
+        later = Score.objects.create(nickname="Player10", score=3)
+        Score.objects.create(nickname="Player10", score=3)
+        Score.objects.filter(pk=first.pk).update(last_played_at=NOW)
+        Score.objects.filter(player=None).update(last_played_at=NOW + timedelta(seconds=1))
+        self.command()
+        self.assertEqual(Score.objects.get(player__is_legacy=True).pk, later.pk)
+        self.assertEqual(ScoreAttempt.objects.values("player").order_by().distinct().count(), 2)
+        self.assertEqual(Player.objects.filter(is_legacy=True, display_name_norm="mint").count(), 2)
+        self.assertEqual(self.command(), self.unchanged)
+        response = self.client.post(SCORES_URL, {"score": 1}, content_type="application/json")
+        self.assertEqual(response.json()["nickname"], "Player11")
+        self.assertTrue(Score.objects.filter(player=None, nickname="Player11").exists())
+
+    def test_deferred_work_retries_collisions_and_commits_only_completed_batches(self):
+        Player.objects.create(public_tag="TAG001")
+        for name in ("First", "Next"):
+            ScoreAttempt.objects.create(nickname=name, score=1)
+        with patch.object(backfill, "AUTO_ROW_LIMIT", 1):
+            self.assertEqual(backfill.backfill(apps, connection.alias, automatic=True), {"deferred": True})
+        self.assertFalse(Player.objects.filter(is_legacy=True).exists())
+        with patch.object(backfill, "_tag", side_effect=["TAG001", "TAG002", RuntimeError("stop")]):
+            with self.assertRaisesMessage(RuntimeError, "stop"):
+                self.command()
+        self.assertEqual(ScoreAttempt.objects.get(player=None).nickname, "Next")
+        self.assertEqual(self.command(), "players_created=1 attempts_linked=1 bests_changed=0")
+        self.assertEqual(self.command(), self.unchanged)
+        with self.assertRaises(CommandError):
+            self.command(0)
 
 
 class ScoreSubmissionTests(TestCase):

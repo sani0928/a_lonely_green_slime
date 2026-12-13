@@ -2,6 +2,7 @@ from datetime import timedelta
 import re
 
 from django.conf import settings
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import api_view, authentication_classes
@@ -20,7 +21,9 @@ PERIOD_DAYS = {"7d": 7, "30d": 30, "1y": 365}
 
 def _generate_auto_player_nickname():
     """Generate the next PlayerN nickname for anonymous submissions."""
-    qs = Score.objects.filter(player__isnull=True, nickname__startswith="Player").only("nickname")
+    qs = Score.objects.filter(
+        Q(player__isnull=True) | Q(player__is_legacy=True), nickname__startswith="Player"
+    ).only("nickname")
     max_n = 0
     pattern = re.compile(r"^Player(\d+)$")
     for obj in qs:
