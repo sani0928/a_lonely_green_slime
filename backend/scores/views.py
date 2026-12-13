@@ -196,9 +196,9 @@ class ScoreRunSubmitView(ScoreRunAPIView):
             if request.content_type.split(";", 1)[0].strip().lower() != "application/json":
                 raise InvalidSubmission()
             submission = parse_submission(request.read(MAX_SUBMISSION_BYTES + 1), run_id)
+            result = submit_score_run(run_id, request.user, submission)
         except InvalidSubmission:
             return Response({"code": "invalid_body"}, status=status.HTTP_400_BAD_REQUEST)
 
-        result = submit_score_run(run_id, request.user, submission)
         self.refresh_credential_on_success = not result.replayed
         return Response(result.body, status=result.status)

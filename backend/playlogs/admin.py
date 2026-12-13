@@ -5,6 +5,14 @@ from .models import PlayLog
 
 @admin.register(PlayLog)
 class PlayLogAdmin(admin.ModelAdmin):
+    readonly_fields = ("player", "score_run")
+
+    def has_change_permission(self, request, obj=None):
+        return (obj is None or obj.score_run_id is None) and super().has_change_permission(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        return (obj is None or obj.score_run_id is None) and super().has_delete_permission(request, obj)
+
     @staticmethod
     def snapshots_count(obj):
         return len(obj.snapshots or [])

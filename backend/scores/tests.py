@@ -328,6 +328,8 @@ def submission_url(run_id):
 
 
 def score_submission(run_id, score=120, /, **fields):
+    seconds = fields.get("play_seconds", 30.5)
+    minutes = int(seconds // 60) if type(seconds) in (int, float) and 0 <= seconds <= 21605 else 0
     return {
         "run_id": str(run_id),
         "score": score,
@@ -335,6 +337,13 @@ def score_submission(run_id, score=120, /, **fields):
         "play_seconds": 30.5,
         "is_clear": False,
         "client_version": "0.9.6",
+        "playlog": {
+            "started_at": NOW.isoformat(),
+            "contact_hits": 1, "projectile_hits": 2,
+            "shooter_contact_hits": 0, "shooter_projectile_hits": 1,
+            "kills_total": 10,
+            "snapshots": [{"t_sec": 60 * i, "kills": 5} for i in range(1, min(minutes, 120) + 1)],
+        },
         **fields,
     }
 
@@ -379,8 +388,7 @@ RUN_API_SETTINGS = dict(
 )
 
 
-@override_settings(**RUN_API_SETTINGS)
-class ScoreRunApiTests(TestCase):
+class ScoreRunApiMixin:
     def setUp(self):
         caches["player_throttles"].clear()
         self.player = Player.objects.create(public_tag="SCORE1", display_name="Slime")
@@ -405,6 +413,9 @@ class ScoreRunApiTests(TestCase):
             HTTP_X_CSRFTOKEN=self.csrf,
         )
 
+
+@override_settings(**RUN_API_SETTINGS)
+class ScoreRunApiTests(ScoreRunApiMixin, TestCase):
     def test_run_issuance_stores_owning_device_and_six_hour_expiry(self):
         before = django_timezone.now()
         response = self.post(RUNS_URL, {}, HTTP_X_CSRFTOKEN=self.csrf)
@@ -627,9 +638,9 @@ class ScoreRunApiTests(TestCase):
         self.assertFalse(Score.objects.exists())
         self.assertFalse(ScoreAttempt.objects.exists())
 
-    def test_replay_after_response_loss_returns_original_receipt_and_skips_playlog(self):
+    def test_replay_after_response_loss_returns_original_receipt_and_keeps_playlog(self):
         run = create_run(self.credential)
-        payload = score_submission(run.pk, playlog={"kills_total": 1})
+        payload = score_submission(run.pk)
         first = self.submit(run, payload)
         expected = {
             "player_id": str(self.player.pk), "public_tag": "SCORE1", "nickname": "Slime",
@@ -638,10 +649,7 @@ class ScoreRunApiTests(TestCase):
         self.assertEqual((first.status_code, first.json()), (201, expected))
         run.refresh_from_db()
         self.assertEqual((run.receipt_status, run.receipt_body), (201, expected))
-        canonical = (
-            '{"base_score":120,"client_version":"0.9.6","is_clear":false,'
-            '"play_seconds":30.5,"run_id":"' + str(run.pk) + '","score":120}'
-        )
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         self.assertEqual(run.request_digest, sha256(canonical.encode()).hexdigest())
         attempt = ScoreAttempt.objects.get()
         best = Score.objects.get()
@@ -653,11 +661,11 @@ class ScoreRunApiTests(TestCase):
         updated = self.submit(higher, score_submission(higher.pk, 300))
         self.assertEqual((updated.status_code, updated.json()["status"]), (200, "updated"))
         changed_order = dict(reversed(list(payload.items())))
-        changed_order["playlog"] = {"kills_total": 500}
+        changed_order["playlog"] = dict(reversed(list(payload["playlog"].items())))
         replay = self.submit(run, changed_order)
         self.assertEqual((replay.status_code, replay.json()), (201, expected))
         self.assertEqual(self.submit(run, score_submission(run.pk, 121)).status_code, 409)
-        self.assertFalse(PlayLog.objects.exists())
+        self.assertEqual(PlayLog.objects.count(), 2)
         self.assertEqual(ScoreAttempt.objects.count(), 2)
 
     def test_kept_score_updates_activity_but_keeps_the_best_and_captures_current_name(self):
@@ -905,7 +913,7 @@ class ScoreRunApiTests(TestCase):
         best = Score.objects.values().get()
         leaderboard = self.client.get(SCORES_URL).json()
         run, body = self.make_flagged()
-        PlayLog.objects.create(player=self.player, score_run=run, anonymous_id="player:test", run_id="srun:test")
+        self.assertTrue(PlayLog.objects.filter(score_run=run).exists())
         self.assertEqual(self.client.get(SCORES_URL).json(), leaderboard)
         before = django_timezone.now()
         reviewer = self.review_via_admin(run, "reject_flagged")
@@ -919,7 +927,7 @@ class ScoreRunApiTests(TestCase):
         self.assertGreaterEqual(entry.action_time, before)
         self.assertLessEqual(entry.action_time, django_timezone.now())
         self.assertFalse(review_flagged_run(run.pk, approve=True))
-        self.assertFalse(PlayLog.objects.exists())
+        self.assertEqual(PlayLog.objects.get().final_score, 120)
         self.assertFalse(ScoreAttempt.objects.filter(run=run).exists())
         self.assertEqual(Score.objects.values().get(), best)
         self.assertEqual(self.client.get(SCORES_URL).json(), leaderboard)
@@ -944,14 +952,14 @@ class ScoreRunApiTests(TestCase):
         ScoreRun.objects.filter(pk=young.pk).update(decided_at=now - timedelta(days=14) + timedelta(seconds=1))
         ScoreRun.objects.filter(pk=due.pk).update(decided_at=now - timedelta(days=14))
         ScoreRun.objects.filter(pk=old.pk).update(decided_at=now - timedelta(days=180))
-        PlayLog.objects.create(player=self.player, score_run=due, anonymous_id="player:test", run_id="srun:test")
+        self.assertEqual(PlayLog.objects.count(), 3)
         with patch("django.utils.timezone.now", return_value=now):
             for count in (2, 0):
                 output = StringIO()
                 call_command("expire_flagged_runs", stdout=output)
                 self.assertIn(f"Rejected {count} flagged runs", output.getvalue())
         self.assertEqual(ScoreAttempt.objects.get().run_id, young.pk)
-        self.assertFalse(PlayLog.objects.exists())
+        self.assertEqual(PlayLog.objects.get().score_run_id, young.pk)
         self.assertEqual(ScoreRun.objects.get(pk=due.pk).evidence, due.evidence)
         old.refresh_from_db()
         self.assertEqual((old.status, old.reason_code, old.evidence), ("rejected", "score_above_cap", {}))
@@ -1008,6 +1016,7 @@ class ScoreRunApiTests(TestCase):
         run.refresh_from_db()
         self.assertEqual((run.status, run.request_digest), (ScoreRun.Status.ISSUED, ""))
         self.assertIsNone(run.receipt_body)
+        self.assertFalse(PlayLog.objects.exists())
         self.assertFalse(ScoreAttempt.objects.exists())
         self.assertFalse(Score.objects.exists())
         retry = self.submit(run)
@@ -1170,6 +1179,7 @@ class ConcurrentScoreRunTests(TransactionTestCase):
         run.refresh_from_db()
         self.assertEqual(first, (run.receipt_status, run.receipt_body))
         self.assertEqual(ScoreAttempt.objects.count(), 1)
+        self.assertEqual(PlayLog.objects.get().score_run_id, run.pk)
         self.assertEqual(Score.objects.count(), 1)
 
     def parallel_review(self, run, *, expire=False):
@@ -1255,6 +1265,7 @@ class ConcurrentScoreRunTests(TransactionTestCase):
         run.refresh_from_db()
         self.assertEqual((run.receipt_status, run.receipt_body), (expected_status, accepted))
         self.assertEqual(ScoreAttempt.objects.get().score, accepted["score"])
+        self.assertEqual(PlayLog.objects.get().final_score, accepted["score"])
         self.assertEqual(Score.objects.get().score, accepted["score"])
 
     def test_parallel_same_run_with_different_payloads_accepts_only_one(self):
@@ -1272,6 +1283,7 @@ class ConcurrentScoreRunTests(TransactionTestCase):
         self.assertCountEqual([code for code, _ in results], [200, 201])
         self.assertEqual(Score.objects.get().score, 200)
         self.assertCountEqual(ScoreAttempt.objects.values_list("score", flat=True), [120, 200])
+        self.assertCountEqual(PlayLog.objects.values_list("final_score", flat=True), [120, 200])
         self.assertEqual(ScoreRun.objects.filter(status=ScoreRun.Status.ACCEPTED).count(), 2)
 
     def test_parallel_runs_cannot_lower_an_existing_best(self):
