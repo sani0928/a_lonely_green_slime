@@ -54,6 +54,46 @@ function migrateV1({ input, ...saved }) {
   };
 }
 
+function hasNumbers(value, fields) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) &&
+    fields.every(field => Number.isFinite(value[field]));
+}
+
+const entityChecks = {
+  enemies: enemy => typeof enemy.enemyType === "string" &&
+    hasNumbers(enemy, ["hp", "maxHp", "speed", "scoreValue"]),
+  enemyProjectiles: shot => hasNumbers(shot, ["vx", "vy", "expiresAt", "sourceEnemyId"]),
+  cellProjectiles: shot => typeof shot.homing === "boolean" && typeof shot.returning === "boolean" &&
+    (shot.targetId === null || Number.isSafeInteger(shot.targetId)) && Number.isSafeInteger(shot.chainCount),
+  coins: coin => Number.isFinite(coin.value),
+  items: item => typeof item.kind === "string",
+};
+
+// Only v1 may rely on restoreState's legacy defaults. Reject incomplete v2
+// before the server can replace the original with a new recovery checkpoint.
+function validateV2State(state) {
+  if (!Number.isFinite(state.score) || !Number.isSafeInteger(state.kills) || state.kills < 0 ||
+      !Number.isSafeInteger(state.nextItemKillThreshold) || state.nextItemKillThreshold < 1 ||
+      !Number.isSafeInteger(state.attackUpgradeCount) || state.attackUpgradeCount < 0 ||
+      typeof state.finished !== "boolean") {
+    throw new Error("Invalid event checkpoint score, counters or finished flag");
+  }
+  if (!hasNumbers(state.player, ["x", "y", "hp", "maxHp", "attack", "speed", "invincibleUntil"]) ||
+      !hasNumbers(state.cells, ["activeCount", "radius", "rotationSpeed", "angle"])) {
+    throw new Error("Invalid event checkpoint player or cells");
+  }
+  if (state.pendingChoice !== null && (!Array.isArray(state.pendingChoice) ||
+      !state.pendingChoice.length || !state.pendingChoice.every(choice => typeof choice === "string"))) {
+    throw new Error("Invalid event checkpoint pending choice");
+  }
+  for (const [key, check] of Object.entries(entityChecks)) {
+    if (!Array.isArray(state[key]) || !state[key].every(entity =>
+      hasNumbers(entity, ["id", "x", "y"]) && check(entity))) {
+      throw new Error(`Invalid event checkpoint ${key}`);
+    }
+  }
+}
+
 export function readCheckpoint(saved, currentHash) {
   if (saved.version !== 1 && saved.version !== 2) throw new Error(`Unsupported event checkpoint version: ${saved.version}`);
   if (!Number.isFinite(saved.randomState) || !Number.isFinite(saved.spawnAccumulator) || saved.spawnAccumulator < 0 ||
@@ -62,6 +102,7 @@ export function readCheckpoint(saved, currentHash) {
       !Number.isFinite(saved.elapsed) || saved.elapsed < 0) {
     throw new Error("Invalid event checkpoint counters or random state");
   }
+  if (saved.version === 2) validateV2State(saved);
   const state = saved.version === 1 ? migrateV1(saved) : saved;
   if (!Number.isSafeInteger(state.tick) || state.tick < 0 ||
       !Number.isInteger(state.inputMask) || state.inputMask < 0 || state.inputMask > 15 ||

@@ -41,10 +41,11 @@ test("startup saves abandoned runs and restores the input sequence for returning
   const legacy = createId();
   const unknown = randomUUID();
   const corrupt = randomUUID();
+  const incomplete = new Map();
   const replayed = randomUUID();
   const ticket = createId();
   t.after(async () => {
-    for (const id of [abandoned, returning, reservation, replayed, legacy, unknown, corrupt]) {
+    for (const id of [abandoned, returning, reservation, replayed, legacy, unknown, corrupt, ...incomplete.keys()]) {
       await redis.del(["event:run:" + id, "event:finalize:saved:" + id]);
       await redis.hDel("event:finalize:pending", id);
       await redis.hDel("event:finalize:failed", id);
@@ -57,6 +58,8 @@ test("startup saves abandoned runs and restores the input sequence for returning
   const core = new EventGameCore("integration-seed");
   core.score = 720;
   core.elapsed = 150;
+  core.player.hp = 4;
+  core.spawnEnemy();
   const checkpoint = {
     seed: core.seed, stateGzip: gzipSync(core.serializeCheckpoint()).toString("base64"),
     startedAt: now - 150_000, savedAt: now,
@@ -69,6 +72,22 @@ test("startup saves abandoned runs and restores the input sequence for returning
     ...checkpoint, savedAt: now - 45_000, reconnectUntil: 0,
     stateGzip: gzipSync(returningCore.serializeCheckpoint(2)).toString("base64"),
   }));
+  // These are valid envelopes, gzip streams and JSON documents. Only the v2
+  // simulation state is incomplete. Recovery must not rewrite them as v1.
+  const validV2 = returningCore.serialize();
+  const required = [
+    "score", "kills", "player", "cells", "enemies", "enemyProjectiles", "cellProjectiles",
+    "coins", "items", "nextItemKillThreshold", "finished", "pendingChoice", "attackUpgradeCount",
+  ];
+  for (const missing of [...required.map(key => [key]), ["score", "player", "enemies"]]) {
+    const id = randomUUID();
+    const partial = { ...validV2 };
+    for (const key of missing) delete partial[key];
+    const stateGzip = gzipSync(JSON.stringify(partial)).toString("base64");
+    const original = JSON.stringify({ ...checkpoint, stateGzip });
+    incomplete.set(id, { missing, original });
+    await redis.set(runKey(id), original, { EX: 3900 });
+  }
   await redis.set("event:run:" + reservation, JSON.stringify({ seed: core.seed, startedAt: now }));
   await redis.set("event:run:" + legacy, JSON.stringify({
     seed: core.seed, state: { ...core.snapshot(), enemies: [{}] }, startedAt: now - 150_000,
@@ -158,6 +177,15 @@ test("startup saves abandoned runs and restores the input sequence for returning
   assert.equal(finalized.has(reservation), false);
   assert.equal(finalized.get(legacy).score, 720);
   await waitFor(() => redis.get("event:finalize:saved:" + legacy));
+  for (const [id, { missing, original }] of incomplete) {
+    const label = `v2 missing ${missing.join(", ")}`;
+    assert.equal(await redis.get(runKey(id)), null, label);
+    const archived = JSON.parse(await redis.hGet("event:finalize:failed", id));
+    assert.equal(archived?.kind, "checkpoint", label);
+    assert.equal(archived.checkpoint, original, label);
+    assert.match(archived.reason, /Invalid event checkpoint/, label);
+    assert.equal(finalized.has(id), false, label);
+  }
   assert.match(log, /Unsupported event checkpoint version: 999/);
   for (const [id, original] of [[unknown, unknownCheckpoint], [corrupt, corruptCheckpoint]]) {
     const archived = JSON.parse(await redis.hGet("event:finalize:failed", id));

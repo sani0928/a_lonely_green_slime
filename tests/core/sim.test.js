@@ -87,6 +87,44 @@ test("v1 migration preserves float drift and int32 state, v2 restores only compa
   }
 });
 
+test("v2 rejects incomplete state before legacy restore defaults can fill gaps", () => {
+  const core = new EventGameCore(options.seed);
+  for (let i = 0; i < 50; i++) core.tick();
+  core.spawnCoin(10, 10, 5);
+  core.items.push({ id: core.nextEntityId++, kind: "fragment", x: 40, y: 30 });
+  core.enemyProjectiles.push({
+    id: core.nextEntityId++, sourceEnemyId: core.enemies[0].id,
+    x: 12, y: 24, vx: 6, vy: 0, expiresAt: core.elapsed + 1,
+  });
+  core.pendingChoice = ["attack", "hp"];
+  const saved = core.serialize();
+  assert.deepEqual(createSim({ ...options, restored: saved }).serialize(), saved);
+  for (const field of Object.keys(saved)) {
+    const partial = { ...saved };
+    delete partial[field];
+    assert.throws(() => createSim({ ...options, restored: partial }), /event checkpoint/, field);
+  }
+  for (const invalid of [
+    { score: null }, { kills: "0" }, { player: { ...saved.player, hp: null } }, { cells: {} },
+    { enemies: {} }, { enemies: [null] }, { enemies: [{ ...saved.enemies[0], speed: null }] },
+    { enemyProjectiles: [{}] }, { cellProjectiles: [{ ...saved.cellProjectiles[0], targetId: false }] },
+    { coins: [{ id: 1, x: 10, y: 20 }] }, { items: [null] }, { pendingChoice: [null] },
+    { finished: 0 }, { attackUpgradeCount: -1 }, { nextItemKillThreshold: 0 },
+  ]) {
+    assert.throws(() => createSim({ ...options, restored: { ...saved, ...invalid } }),
+      /Invalid event checkpoint/, JSON.stringify(invalid));
+  }
+
+  const legacy = JSON.parse(core.serializeCheckpoint());
+  delete legacy.score;
+  delete legacy.player;
+  delete legacy.enemies;
+  const restored = new EventGameCore(options.seed, legacy);
+  assert.equal(restored.score, 0);
+  assert.equal(restored.player.hp, BALANCE.PLAYER_BASE_HP);
+  assert.deepEqual(restored.enemies, []);
+});
+
 test("commands run at the completed step boundary, without a choice pause or an extra game tick", () => {
   const sim = createSim(options);
   sim.items.push({ id: 1, kind: "fragment", x: sim.player.x, y: sim.player.y });
