@@ -1,6 +1,6 @@
 # 랭킹 사용자 식별자 전환과 기록 검증 설계
 
-상태: 초안 3차 (설계만, 코드 변경 없음. 1·2차 교차 리뷰 반영)
+상태: 초안 4차 (설계만, 코드 변경 없음. 1·2·최종 교차 리뷰 반영)
 대상: 일반 게임 랭킹(`backend/scores`), 플레이 로그(`backend/playlogs`), 이벤트 랭킹(`backend/events`, `event-server`)
 관련 문서: `docs/playlogs.md`, `docs/event_operations.md`, `docs/design/common_engine.md`(다른 작업에서 작성 예정)
 
@@ -132,7 +132,7 @@ Player
   public_tag        char(4~6), unique, 발급 후 변경 불가 (충돌 시 재생성 재시도, 최대 N회)
   display_name      char(32)          # 기본값 "Player". 태그는 따로 표시하므로 이름에 넣지 않음
   display_name_norm text, index       # NFKC+casefold 결과. 32자 이름이 casefold 후 96자까지 늘어날 수 있어 길이 제한 없는 text
-  user              FK(User, null)    # Google 연결 시 (PR 10a, 6.3)
+  user              FK(User, null)    # PR 10a에서 추가하는 칼럼 (6.3). PR 2의 players.0001에는 없음
   is_legacy         bool
   legacy_nickname   char(32, null)    # 부분 유니크: UniqueConstraint(fields=["legacy_nickname"], condition=Q(is_legacy=True))
   legacy_batch      char(32, null)    # 레거시를 만든 백필 식별자
@@ -206,7 +206,10 @@ D3의 추천은 **쿠키 + 명시적 CSRF 토큰 전달**이다.
 
 1. 프론트는 최초 상태 변경 요청 전에 `GET /api/players/csrf/`(`credentials: "include"`)를 호출한다. 서버는 `ensure_csrf_cookie`로 API 호스트에 `csrftoken` 쿠키를 내리고, 본문 `{"csrf_token": get_token(request)}`(Django 마스킹 토큰)를 돌려준다. CORS는 `CORS_ALLOWED_ORIGINS`의 운영 프론트 출처만 허용(`CORS_ALLOW_CREDENTIALS=True`는 이미 설정됨).
 2. 프론트는 토큰을 메모리에만 들고 모든 비안전 요청에 `X-CSRFToken` 헤더로 보낸다. 403 `csrf_failed`를 받으면 토큰을 한 번 다시 받아 재시도한다.
-3. 서버 검사 지점: 커스텀 인증 클래스는 CSRF를 자동 적용하지 않으므로, `players`·`scores`의 **모든 비안전 메서드 뷰**(첫 `POST /api/players/` 포함, 자격 증명이 없어도)에 `csrf_protect`를 명시한다. Django는 HTTPS에서 `Origin`을 `CSRF_TRUSTED_ORIGINS`와 대조하고, 헤더 토큰을 API 호스트의 `csrftoken` 쿠키와 대조한다.
+3. 서버 검사 지점과 범위: 커스텀 인증 클래스는 CSRF를 자동 적용하지 않으므로, **Player 권한(쿠키)을 쓰는 상태 변경 엔드포인트**에 `csrf_protect`를 명시한다. 대상은 `POST /api/players/`(자격 증명이 없어도), `PATCH /api/players/me/`, `DELETE /api/players/me/credential`, `POST /api/scores/runs/`, `POST /api/scores/runs/<run_id>/submit/`이다. Django는 HTTPS에서 `Origin`을 `CSRF_TRUSTED_ORIGINS`와 대조하고, 헤더 토큰을 API 호스트의 `csrftoken` 쿠키와 대조한다.
+   - **새 경로는 별도 URL이다.** 인증 제출은 `POST /api/scores/runs/<run_id>/submit/`로 하고, 기존 `POST /api/scores/`는 **레거시 전용**으로 남긴다. 레거시 엔드포인트는 인증 클래스를 붙이지 않아(`authentication_classes=[]`) `als_player` 쿠키를 읽지도 쓰지도 않고, 항상 `run=null`, `player=null` 레거시 행만 만든다. Player 권한을 전혀 쓰지 않으므로 CSRF 대상이 아니며, 지금처럼 CSRF 헤더 없는 구 번들 요청을 받는다.
+   - **fallback 금지.** 새 경로 엔드포인트에서 자격 증명 실패(401)나 CSRF 실패(403 `csrf_failed`)가 나면 그대로 거절하고, 레거시 쓰기로 내려보내지 않는다. 레거시 엔드포인트도 요청에 쿠키나 `run_id`가 있다고 새 경로로 보내지 않는다.
+   - CSRF 실패는 API 범위에서 JSON 403 `{"code": "csrf_failed"}`로 응답한다(`CSRF_FAILURE_VIEW` 또는 API 전용 처리).
 4. 대안: API를 프론트와 같은 출처(예: Vercel rewrite로 `/api/*` 프록시)에 두면 쿠키에서 토큰을 읽을 수 있다. 인프라 변경이라 1차 추천은 위 토큰 엔드포인트.
 5. 검증(PR 2 완료 조건): 운영과 같은 두 호스트 구도의 스테이징에서 새 브라우저 첫 발급, `PATCH /api/players/me/`, 허용되지 않은 `Origin`의 POST 거부, CSRF 헤더 없는 POST 거부.
 
@@ -263,7 +266,7 @@ D3의 추천은 **쿠키 + 명시적 CSRF 토큰 전달**이다.
 
 `POST /api/scores/runs/` (자격 증명 + CSRF) → `ScoreRun(status=issued, expires_at=issued_at+6h)` 생성, `{run_id, expires_at}` 반환.
 
-`POST /api/scores/` 새 경로 본문(PR 4부터 `playlog` 포함, PR 3a에서는 `playlog`가 없어도 되고 와도 무시):
+`POST /api/scores/runs/<run_id>/submit/` (자격 증명 + CSRF, 새 경로 전용) 본문(PR 4부터 `playlog` 포함, PR 3a에서는 `playlog`가 없어도 되고 와도 무시). URL의 `run_id`와 본문 `run_id`가 다르면 400:
 
 ```json
 {
@@ -293,7 +296,7 @@ D3의 추천은 **쿠키 + 명시적 CSRF 토큰 전달**이다.
 | 7 | run 이미 결정됨, 같은 digest | 저장된 `receipt_status` | 없음. 저장된 `receipt_body`를 돌려주되 `run_status`만 현재 run 상태로 갱신(관리자 판정 반영) |
 | 8 | run 이미 결정됨, 다른 digest | 409 `run_already_submitted` | 없음 |
 
-- 3·4·5·6은 **조건부 UPDATE로 run을 소비**한다: `ScoreRun.objects.filter(id=run_id, player=request.player, status="issued").update(status=..., decided_at=now, reason_code=..., evidence=..., request_digest=..., receipt_status=..., receipt_body=...)`. 판정과 응답 본문은 UPDATE 전에 계산한다(입력은 본문과 run 행뿐). 영향받은 행이 0이면 run을 다시 읽어 2·7·8로 보낸다. 조건부 UPDATE는 SQLite에서도 원자적이며, `select_for_update()`(SQLite에서 무효)에 의존하지 않는다.
+- 3·4·5·6은 **조건부 UPDATE로 run을 소비**한다: `ScoreRun.objects.filter(id=run_id, player=request.player, status="issued").update(status=..., decided_at=now, reason_code=..., evidence=..., request_digest=..., receipt_status=..., receipt_body=...)`. 판정(상태·사유·evidence)은 UPDATE 전에 계산한다(입력은 본문과 run 행뿐). 영향받은 행이 0이면 run을 다시 읽어 2·7·8로 보낸다. 1이면 같은 트랜잭션 안에서 attempt·로그·최고점을 처리한 뒤 그 결과(`created`/`updated`/`kept`, 201/200)로 영수증(`receipt_status`, `receipt_body`)을 채우고 커밋한다. 재시도 요청은 커밋된 영수증만 본다. 조건부 UPDATE는 SQLite에서도 원자적이며, `select_for_update()`(SQLite에서 무효)에 의존하지 않는다.
 - 3·4는 오류 응답이지만 예외를 던지지 않고 정상 커밋한다. 그래서 같은 요청을 재시도하면 7로 같은 410/422가 나온다(200/409로 바뀌지 않음).
 - 5·6에서 attempt·로그·최고점 쓰기 중 예외가 나면 트랜잭션 전체가 롤백되어 run은 `issued`로 남고, 클라이언트는 같은 본문으로 재시도할 수 있다.
 - 최고점(5만): `Score.objects.get_or_create(player=p, defaults={"score": new, "nickname": p.display_name})`. Django 내장 `get_or_create`는 경쟁 삽입의 `IntegrityError`를 자체 savepoint로 잡고 다시 읽는다(부분 유니크 제약이 근거). 새로 만들었으면 `created`. 아니면 `Score.objects.filter(player=p, score__lt=new).update(score=new, last_played_at=now)`의 영향 행 수로 `updated`/`kept`를 정하고, `kept`면 `filter(player=p).update(last_played_at=now)`로 활동 시각만 갱신한다(`update()`는 `auto_now`를 적용하지 않으므로 명시). `last_played_at`의 의미는 지금과 같이 "마지막으로 accepted 판을 제출한 시각"이다.
@@ -344,9 +347,11 @@ D3의 추천은 **쿠키 + 명시적 CSRF 토큰 전달**이다.
 
 ```text
 공개(attempt) =
-    ( run IS NULL  AND (status IS NULL OR status = 'accepted') )   # 레거시: 구 프로세스·호환 경로·기존 데이터
- OR ( run IS NOT NULL AND status = 'accepted' )                     # 새 경로
- AND ( player IS NULL OR player.is_banned = false )                 # ban은 두 갈래 모두에 적용
+  (
+      ( run IS NULL  AND (status IS NULL OR status = 'accepted') )   # 레거시: 구 프로세스·호환 경로·기존 데이터
+   OR ( run IS NOT NULL AND status = 'accepted' )                     # 새 경로
+  )
+  AND ( player IS NULL OR player.is_banned = false )                 # ban은 두 갈래 전체에 적용
 ```
 
 - 닉네임 모드(`SCORES_LEADERBOARD_BY_PLAYER=off`, PR 3a부터): 공개 attempt를 닉네임으로 중복 제거. 동명 Player는 합쳐진다(지금과 같은 품질).
@@ -380,7 +385,7 @@ D3의 추천은 **쿠키 + 명시적 CSRF 토큰 전달**이다.
 
 1. **PR 3a 배포 시점부터 쓰기를 구분한다.**
    - 인증 새 경로: `run`·`player`·`status` 채움.
-   - 무인증 호환 경로(PR 3a 이후 코드): `run=null`, `player=null`, `status=accepted`. 호환 경로의 `Score` 조회·갱신은 `player__isnull=True` 행으로 한정해, 같은 표시 이름을 쓰는 새 경로 Player의 최고점 행을 건드리지 않는다.
+   - 레거시 엔드포인트 `POST /api/scores/`(PR 3a 이후 코드, 쿠키 무시): `run=null`, `player=null`, `status=accepted`. 호환 경로의 `Score` 조회·갱신은 `player__isnull=True` 행으로 한정해, 같은 표시 이름을 쓰는 새 경로 Player의 최고점 행을 건드리지 않는다.
    - 마이그레이션 직후 잠시 도는 **구 프로세스**는 새 칼럼을 모르고 모두 NULL로 쓴다. 레거시 판별을 `run IS NULL`로 하므로(2.3) 이 행도 백필·공개 기준·누락 검사에 그대로 잡힌다.
    - 새 경로도 `ScoreAttempt.nickname`에 표시 이름 스냅샷을 채운다.
 2. **백필 알고리즘**(`scores.0006`과 관리 명령 `backfill_legacy_players`가 같은 함수를 씀):
@@ -389,7 +394,7 @@ D3의 추천은 **쿠키 + 명시적 CSRF 토큰 전달**이다.
    - **최고점 대표행**: 닉네임별로, 레거시 Player에 이미 연결된 대표 `Score` 행(있으면)과 `player IS NULL`인 같은 닉네임 후보 행들을 **함께 비교**해 최고(`score` 내림차순 → `last_played_at` 내림차순 → `id` 오름차순) 한 행을 고른다. 한 트랜잭션에서 레거시 Player 행을 잠그고(PostgreSQL `select_for_update`, 백필은 운영·스테이징 PostgreSQL에서만 실행), 대표가 바뀌면 기존 대표의 `player`를 먼저 null로 바꾼 뒤 새 대표에 연결한다(부분 유니크를 깨지 않음). 대표가 아닌 행은 `player=null`로 보존한다.
    - 배치 처리(예: 닉네임 500개 단위 트랜잭션). 조건이 `player IS NULL`이라 중단 후 재실행하면 남은 행만 처리한다. 원래 `played_at`·`created_at`·행 수는 바꾸지 않는다.
    - 대량이면 마이그레이션은 작은 데이터에서만 즉시 처리하고 나머지는 관리 명령으로 돌린다(스테이징 측정 후 결정, PR 6).
-3. **호환 쓰기 종료**: `SCORES_REQUIRE_PLAYER=on`, `SCORES_REQUIRE_RUN=on`(환경 변수). 무인증 제출은 401/400.
+3. **호환 쓰기 종료**: `SCORES_LEGACY_WRITES=off`(환경 변수). 레거시 엔드포인트의 POST와 구 `POST /api/playlogs/`는 410 `legacy_closed`를 돌려준다(GET은 유지). 새 경로는 영향 없음.
 4. **배수(drain) 확인**: Railway는 환경 변수 변경 시 재배포하며, 새 배포가 healthy가 된 뒤 이전 배포를 내린다. 다음을 모두 확인한 뒤 다음 단계로 간다.
    - `/health/`가 현재 플래그 값(또는 배포 ID)을 돌려주도록 PR 8에서 확장하고, 이전 배포가 종료됐음을 Railway에서 확인.
    - 종료 후 gunicorn 요청 타임아웃(기본 30초)만큼 더 기다린다.
@@ -403,18 +408,31 @@ PR 6 통합 테스트(하나의 시나리오): 같은 닉네임 `Score` 중복 2
 
 ### 4.4 롤백
 
-- **운영 롤백 = 플래그 전환 + PR 3a 이상 코드로의 코드 롤백.**
-  - `SCORES_LEADERBOARD_BY_PLAYER=off`: 닉네임 모드로 돌아간다. 공통 공개 기준(3.5) 덕분에 `flagged`·ban은 계속 제외되고, 동명 Player만 다시 합쳐진다.
-  - `SCORES_REQUIRE_*=off`: 무인증 제출을 다시 받는다(`run=null`, `player=null`로 저장되므로 이후 다시 백필 가능).
-  - **코드 롤백 하한은 PR 3a가 포함된 릴리스**다. 이 릴리스부터 호환 경로가 `player IS NULL` 행만 다루고 공개 기준을 적용한다.
-- **PR 3a 이전 코드로 되돌리기**는 쓰기를 멈춘 상태에서만 한다. 그 코드는 `Score`를 닉네임만으로 골라 새 경로 Player의 최고점 행을 갱신할 수 있고, `flagged`를 노출하며 ban을 무시하기 때문이다. 방법: 점수 POST를 503으로 막는 유지보수 플래그(PR 3a에서 함께 추가)를 켠 뒤 되돌리고, 복귀할 때까지 제출을 받지 않는다.
-- **물리적 역마이그레이션**은 보존해야 할 쓰기가 생기기 전에만 허용한다.
-  - `players.0001`: 실제 브라우저가 Player를 발급받기 시작하는 시점은 프론트 전환(PR 5) 배포다. 그 전에는 Player·자격 증명 행이 테스트용뿐이라 되돌릴 수 있다. PR 5 배포 후에는 되돌리지 않는다(되돌리면 모든 사용자의 자격 증명과 연결이 사라진다).
-  - `scores.0005`/`playlogs.0003`: 새 경로 run이 하나라도 생긴 뒤에는 되돌리지 않는다.
-  - 그래도 필요하면 `ScoreRun`·`Player`·`PlayerCredential`·`PlayerNameChange`를 먼저 내보내고 복구 절차를 스테이징에서 검증한 뒤에만 한다.
+**플래그(PR 3a에서 모두 추가).**
+
+| 플래그 | 기본값 | 효과 |
+|---|---|---|
+| `SCORES_LEGACY_WRITES` | on (PR 8에서 off) | off면 레거시 `POST /api/scores/`와 구 `POST /api/playlogs/`가 410 `legacy_closed` |
+| `SCORES_NEW_PATH_ENABLED` | off | on일 때만 `POST /api/players/`, `POST /api/scores/runs/`, `.../submit/`가 열림. 판정 규칙(PR 3b)과 로그 결합(PR 4)이 배포된 뒤 PR 5와 함께 켠다. 그래서 PR 3a 단독으로는 검사 없는 새 쓰기가 생기지 않는다 |
+| `SCORES_WRITES_PAUSED` | off | on이면 위 모든 쓰기(레거시·새 경로·플레이어 발급·이름 변경)가 503 `writes_paused`. 읽기는 유지 |
+| `SCORES_LEADERBOARD_BY_PLAYER` | off (PR 8에서 on) | Player 모드 랭킹 |
+
+**모드별 롤백 하한.**
+
+| 모드 | 되돌릴 수 있는 가장 오래된 백엔드 릴리스 | 조건 |
+|---|---|---|
+| A. 쓰기 유지 | **PR 4가 포함된 릴리스**(PR 3a·3b·4 포함) | 새 경로가 켜진 뒤 쓰기를 유지하려면 판정 규칙과 로그 결합이 있는 릴리스여야 한다. 그보다 앞 릴리스로 가면 새 제출이 검사 없이 `accepted`로 공개된다 |
+| B. 읽기 전용 | **PR 3a가 포함된 릴리스** | 되돌리기 **전에** `SCORES_WRITES_PAUSED=on`을 켜고, 대상 릴리스에서도 켜진 채로 둔다(PR 3a에 플래그가 있으므로 대상 이미지에서도 차단이 유지된다). 공개 기준(3.5)이 있어 flagged·ban은 계속 숨겨진다. 복귀할 때까지 쓰기를 받지 않는다 |
+| C. PR 3a 이전 | **운영 옵션에서 제외** | 그 이미지에는 쓰기 차단 플래그도 공개 기준도 없어 POST를 막을 수 없고, 구 GET이 flagged·ban을 노출하며, 구 POST가 닉네임만으로 새 Player의 `Score`를 갱신할 수 있다. 지금 구조(Railway가 Django에 직접 연결)에는 이미지 밖에서 쓰기를 막거나 GET을 숨길 라우팅 계층이 없다. 그런 계층을 따로 두기 전까지는 쓰지 않는다. 예외는 `SCORES_NEW_PATH_ENABLED`가 한 번도 켜지지 않았고 flagged·ban·비레거시 Player 행이 0건인 경우뿐이다(아직 새 데이터가 없으므로 구 코드가 망가뜨릴 것이 없다) |
+
+- 플래그 롤백: `SCORES_LEADERBOARD_BY_PLAYER=off`는 닉네임 모드로 돌아간다(flagged·ban은 계속 제외, 동명 Player만 합쳐짐). `SCORES_LEGACY_WRITES=on`은 레거시 쓰기를 다시 받는다(`run=null`, `player=null`이라 이후 다시 백필 가능).
+- **물리적 역마이그레이션의 경계는 날짜가 아니라 데이터**다. `POST /api/players/`는 PR 2에서 생기므로 PR 5 전이라도 실제 사용자 행이 생길 수 있다(그래서 `SCORES_NEW_PATH_ENABLED` 기본 off로 막는다). 되돌리기 직전에 운영 DB에서 확인한다.
+  - `players.0001`: 비레거시 `Player`, `PlayerCredential`, `PlayerNameChange`가 모두 0건일 때만. 하나라도 있으면 되돌리지 않는다(레거시 Player는 아래 0006 역함수가 다룬다).
+  - `scores.0005`/`playlogs.0003`: `ScoreRun`이 0건일 때만.
+  - 그래도 필요하면 해당 테이블을 먼저 내보내고 복구 절차를 스테이징에서 검증한 뒤에만 한다.
 - **`scores.0006` 역함수 범위**: `legacy_batch="0006"`이고 `legacy_modified=False`인 레거시 Player에 연결된 `run IS NULL` 시도·`Score`의 `player`만 null로 되돌리고, 그 Player 중 남은 참조가 없는 것만 지운다. 관리자 수정·이전·ban 같은 사람의 조치는 해당 레거시 Player에 `legacy_modified=True`를 남기므로(PR 3b·PR 9의 관리자 액션이 설정) 역함수가 건드리지 않고 건수만 출력한다. 이전으로 다른 Player에 옮겨진 시도는 애초에 조건에 걸리지 않는다. 관리 명령으로 실행된 최종 백필도 같은 `legacy_batch` 값을 쓴다.
-- 스테이징 검증(PR 6 완료 조건): 운영 DB를 PostgreSQL 스테이징에 복원 → 정방향 → 새 경로·호환 경로·구 프로세스 쓰기 → 플래그 롤백 → PR 3a 릴리스로 코드 롤백 → 재적용 → 백필 재실행. 단계마다 행 수와 랭킹 결과를 비교한다(`docs/railway_staging.md`).
-- 최종 정리(호환 경로 제거, `Score.nickname` 의존 제거)는 안정화 후 별도 PR로 하고, 그 PR부터 코드 롤백 하한이 올라감을 명시한다.
+- 스테이징 검증(PR 6·PR 8 완료 조건): 운영 DB를 PostgreSQL 스테이징에 복원 → 정방향 → 새 경로·레거시·구 프로세스 쓰기 → 플래그 롤백 → 모드 A(PR 4 릴리스)와 모드 B(`SCORES_WRITES_PAUSED=on` 후 PR 3a 릴리스)로 각각 코드 롤백 → **대상 릴리스가 뜬 뒤에도** 쓰기 차단(모드 B), flagged·ban 숨김, 행 수 보존을 확인 → 재적용 → 백필 재실행(`docs/railway_staging.md`).
+- 최종 정리(호환 경로 제거, `Score.nickname` 의존 제거)는 안정화 후 별도 PR로 하고, 그 PR부터 모드 A·B 하한이 올라감을 명시한다.
 
 ### 4.5 레거시 기록 소유권
 
@@ -438,30 +456,35 @@ PR 6 통합 테스트(하나의 시나리오): 같은 닉네임 `Score` 중복 2
 ### PR 2. `players` 앱: Player, 기기별 자격 증명, CSRF, 인증, 스로틀 (선행: D2, D3, D5)
 
 - 파일: `backend/players/{models,views,urls,authentication,throttles,admin,tests}.py`, `backend/players/management/commands/purge_orphan_players.py`, `backend/players/migrations/0001_initial.py`, `backend/config/settings.py`(`INSTALLED_APPS`, 공유 캐시, 스로틀 비율, `NUM_PROXIES`), `backend/config/urls.py`(`api/players/`).
-- 내용: 2.3~2.5. `GET /api/players/csrf/`, `POST /api/players/`, `GET/PATCH /api/players/me/`(이름 규칙, 변경 이력, 하루 1회 제한), `DELETE /api/players/me/credential`. 모든 비안전 뷰에 `csrf_protect`. 태그 충돌 재시도. 슬라이딩 만료와 `Set-Cookie` 재발행. 고아 Player 정리 명령.
+- 내용: 2.3~2.5. `GET /api/players/csrf/`, `POST /api/players/`, `GET/PATCH /api/players/me/`(이름 규칙, 변경 이력, 하루 1회 제한), `DELETE /api/players/me/credential`. 2.4-3의 엔드포인트에 `csrf_protect`와 JSON `csrf_failed` 응답. `POST /api/players/`는 `SCORES_NEW_PATH_ENABLED`가 off면 404(PR 3a에서 플래그가 생기기 전까지는 같은 의미의 설정값으로 닫아 둠). 태그 충돌 재시도. 슬라이딩 만료와 `Set-Cookie` 재발행. 고아 Player 정리 명령.
 - 테스트: 원문 비밀값 미저장, 만료·폐기·위조 자격 증명 401과 `WWW-Authenticate`/본문 코드, ban 403, 429 + `Retry-After`, CSRF 토큰 없는/틀린 POST·PATCH·DELETE 403, 허용 안 된 `Origin` 403, 표시 이름 정규화(제어·양방향 문자, NFKC 후 길이, casefold 후 96자 이름 저장), 태그 충돌 재시도, 서버 만료 연장 시 쿠키 `Max-Age` 재발행, 인증 클래스가 이벤트/계정 뷰에 적용되지 않음.
-- 완료 조건: 기존 테스트 통과. 2.4의 두 호스트 구도 스테이징 검증 통과.
+- 완료 조건: 기존 테스트 통과. 2.4의 두 호스트 구도 스테이징 검증 통과(DRF 뷰의 기본 CSRF 면제와 데코레이터 순서 때문에 검사가 빠지지 않는지 쿠키를 쓰는 실제 브라우저 요청으로 확인).
 
 ### PR 3a. 스키마, run 발급, 원자적 제출, 공통 공개 기준 (플래그 뒤)
 
-- 파일: `backend/scores/{models,views,urls,services,tests}.py`, `backend/scores/migrations/0005_player_run.py`, `backend/playlogs/{models,views}.py`, `backend/playlogs/migrations/0003_player_run.py`, `backend/config/settings.py`(플래그, 유지보수 플래그), `.github/workflows/ci.yml`(Django 잡에 PostgreSQL 서비스 추가).
+- 파일: `backend/scores/{models,views,urls,services,tests}.py`, `backend/scores/migrations/0005_player_run.py`, `backend/playlogs/{models,views}.py`, `backend/playlogs/migrations/0003_player_run.py`, `backend/config/settings.py`(4.4의 플래그 4개), `.github/workflows/ci.yml`(Django 잡에 PostgreSQL 서비스 추가).
 - 내용:
-  - 2.3 스키마, `POST /api/scores/runs/`.
+  - 2.3 스키마, `POST /api/scores/runs/`, `POST /api/scores/runs/<run_id>/submit/`(새 경로 전용 URL, 자격 증명 + CSRF).
   - 3.2 상태 전이표 중 1·2·3·5·7·8번(판정 규칙이 아직 없으므로 4·6번은 PR 3b). `playlog` 필드는 받지만 무시.
+  - 기존 `POST /api/scores/`는 레거시 전용으로 고정(인증 클래스 없음, 쿠키 무시, CSRF 대상 아님, 2.4-3).
   - 3.5 공통 공개 기준을 **기존 GET(닉네임 모드)에 적용**. Player 모드는 PR 7.
-  - 4.3-1의 쓰기 구분, 호환 경로 `Score`의 `player IS NULL` 한정.
+  - 4.3-1의 쓰기 구분, 레거시 `Score`의 `player IS NULL` 한정.
   - 구 `POST /api/playlogs/`의 예약 접두어 거부와 `score_run IS NULL` 한정(2.3).
-  - 점수 POST 유지보수 플래그(503).
-- 플래그 조합과 동작:
+  - 4.4의 플래그 4개. `SCORES_NEW_PATH_ENABLED`는 기본 off라 이 PR만 배포해서는 검사 없는 새 쓰기가 생기지 않는다.
+- 요청별 동작(모든 경우 fallback 없음):
 
-  | `SCORES_REQUIRE_PLAYER` | `SCORES_REQUIRE_RUN` | 자격 증명 없음 | 자격 증명 있음 + `run_id` 없음 | 잘못된 자격 증명 | 자격 증명 + `run_id` |
-  |---|---|---|---|---|---|
-  | off | off | 호환 경로 | 호환 경로(Player 무시) | 401 | 새 경로 |
-  | on | off | 401 | 400 `run_required` | 401 | 새 경로 |
-  | on | on | 401 | 400 `run_required` | 401 | 새 경로 |
-  | off | on | 허용하지 않는 조합(설정 검사 오류) | | | |
+  | 요청 | `SCORES_LEGACY_WRITES` | `SCORES_NEW_PATH_ENABLED` | 결과 |
+  |---|---|---|---|
+  | 구 번들 `POST /api/scores/`(CSRF·쿠키 없음) | on | 무관 | 201/200 레거시 행 |
+  | 구 번들 `POST /api/scores/` | off | 무관 | 410 `legacy_closed` |
+  | `POST /api/scores/`에 `als_player` 쿠키·`run_id`가 붙어 옴 | on | 무관 | 쿠키·`run_id` 무시, 레거시 행(새 경로로 보내지 않음) |
+  | 새 번들 `.../submit/`, 유효 자격 + 유효 CSRF | 무관 | on | 3.2 전이표 |
+  | 새 번들 `.../submit/` | 무관 | off | 404 |
+  | `.../submit/`, CSRF 헤더 없음 또는 틀린 토큰 | 무관 | on | 403 `csrf_failed`, 쓰기 없음 |
+  | `.../submit/`, 자격 증명 없음/위조/만료 | 무관 | on | 401, 쓰기 없음 |
+  | 모든 쓰기, `SCORES_WRITES_PAUSED=on` | 무관 | 무관 | 503 `writes_paused` |
 
-- 테스트: 3.2 마지막 항목의 동시성·재시도 시나리오 전부, 만료 후 재시도가 계속 410, 정상 저장 후 응답 유실 재시도가 같은 영수증, 최초 최고점 `created`와 `Score` 초기값(`score`, `nickname`), 호환 경로가 동명 새 경로 Player의 `Score`를 갱신하지 않음, 3.5 공개 기준 표(닉네임 모드), 구 프로세스 INSERT(새 칼럼 NULL) 행 공개, 플레이로그 구 API가 `score_run` 있는 행을 갱신하지 못함, 플래그 조합 전부.
+- 테스트: 위 표 전부(구 번들·새 번들 요청 형태 × 플래그 on/off × CSRF 없음/틀린 토큰/정상 × 자격 없음/위조/정상), 3.2 마지막 항목의 동시성·재시도 시나리오, 만료 후 재시도가 계속 410, 정상 저장 후 응답 유실 재시도가 같은 영수증, 최초 최고점 `created`와 `Score` 초기값, 레거시 쓰기가 동명 새 경로 Player의 `Score`를 갱신하지 않음, 3.5 공개 기준(닉네임 모드), 구 프로세스 INSERT(새 칼럼 NULL) 행 공개, 플레이로그 구 API가 `score_run` 있는 행을 갱신하지 못함.
 - 완료 조건: 플래그 off에서 PR 1 테스트 통과(공개 기준으로 의도적으로 바뀐 경우만 수정), SQLite/PostgreSQL 둘 다 통과.
 
 ### PR 3b. 판정 규칙과 flagged 검토
@@ -483,7 +506,8 @@ PR 6 통합 테스트(하나의 시나리오): 같은 닉네임 `Score` 중복 2
 - 파일: `src/api/scoreApi.js`, `src/scenes/GameScene.js`, `src/ui/overlayUi.js`, `src/ui/nicknameOverlay.js`, `src/ui/leaderboardOverlay.js`, `tests/frontend/scoreApi.test.js`(신설).
 - 내용: CSRF 토큰 초기화(2.4), `me` 확인 후 발급(탭 락), 시작 시 run 발급(메뉴 시작과 재시작 버튼 경로 모두), 점수+로그 한 요청 제출, `run_status`(flagged/rejected) 표시, 닉네임 확정 시 `PATCH /api/players/me/`, 태그 표시. run 발급 실패 시 게임은 시작하되 "이번 판은 기록되지 않음". 오프라인 보관 없음(D12).
 - 테스트(`fakes.js` 패턴): 401만 재발급, 403/429/5xx 재발급 안 함, 403 `csrf_failed` 시 토큰 재수신 1회, 진행 중 run에서 401 시 제출 생략, 재시작 시 새 run, 이전 판의 늦은 응답이 새 판을 덮지 않음, **`EventGameScene`(`serverControlled: true`)에서 일반 run 발급·점수 제출·로그 전송이 없음**.
-- 완료 조건: `npm test` 통과, 두 호스트 구도 스테이징에서 새 브라우저 첫 판 저장 확인. **이 PR 배포부터 `players.0001` 물리적 역전환 금지(4.4).**
+- 배포 순서: PR 3b·PR 4 백엔드가 운영에 있는 상태에서 이 프론트를 배포하고 `SCORES_NEW_PATH_ENABLED=on`. 이 시점부터 보존 대상 Player 행이 생기므로 4.4의 역마이그레이션 조건이 사실상 닫힌다.
+- 완료 조건: `npm test` 통과, 두 호스트 구도 스테이징에서 새 브라우저 첫 판 저장 확인.
 
 ### PR 6. 레거시 백필
 
@@ -509,7 +533,7 @@ PR 6 통합 테스트(하나의 시나리오): 같은 닉네임 `Score` 중복 2
   - flagged 비율 = `flagged`인 `ScoreRun` 수 / 결정된 `ScoreRun` 수 < Z%.
   - 분모(새 경로 결정 run)가 최소 표본(예: 200) 미만이면 판단하지 않고 기간을 늘린다. 0건이면 전환하지 않는다.
 - 롤백 절차: 4.4. 플래그별로 무엇이 노출되는지 체크리스트에 적는다.
-- 테스트: 기본값 on에서 무인증 401, run 없는 제출 400, 플래그 조합 회귀, 리포트 명령의 분자·분모와 표본 부족 처리.
+- 테스트: 운영과 같은 두 호스트 구도에서 구 번들·새 번들 × `SCORES_LEGACY_WRITES` on/off × CSRF 없음/틀린 토큰 조합(PR 3a 표와 같은 기대값), 레거시 종료 후 새 경로 정상 동작, 리포트 명령의 분자·분모와 표본 부족 처리, 4.4 스테이징 롤백 시나리오(모드 A·B).
 
 ### PR 9 (선택). 레거시 수동 이전 도구 (선행: D10)
 
@@ -525,6 +549,17 @@ PR 6 통합 테스트(하나의 시나리오): 같은 닉네임 `Score` 중복 2
 
 ---
 
+### 5.1 구현 시 주의 (최종 리뷰 기록)
+
+범위를 바꾸지 않는 구현 메모다.
+
+- 공개 기준 Q 식은 (레거시 OR 새 경로) 전체에 ban 조건을 AND 한다(3.5 의사식 괄호). ban된 레거시 행 테스트로 확인.
+- 영수증은 run 소비 UPDATE 뒤, 같은 트랜잭션 안에서 attempt·로그·최고점 결과로 채운다(3.2). `request_digest` 정규화는 PR 3a(로그 없음)와 PR 4(로그 포함) 사이에서 버전별로 안정적이어야 한다.
+- CSRF 토큰 GET은 `Cache-Control: no-store`. DRF `APIView`의 기본 CSRF 면제와 데코레이터 순서 때문에 검사가 빠지지 않는지 실제 쿠키 요청으로 테스트.
+- 백필: 데이터 마이그레이션과 관리 명령이 같은 배타 잠금 아래 돌거나 운영 중 동시 실행을 막는다. PostgreSQL에서 배치 커밋이 필요하면 바깥 마이그레이션 트랜잭션(`atomic = False`)과 배치 트랜잭션 경계를 나눈다. 배수 시각 `T`는 "새 배포 healthy" 시각이 아니라 "이전 배포 종료 + 진행 중 요청 소진" 시각으로 잡는다.
+- PlayLog 테스트: 기존 복합 유니크 때문에 같은 두 문자열 키의 중복 행 fixture는 만들 수 없다. 운영에 예약 접두어(`player:`, `srun:`) 값이 이미 있는지 먼저 확인하고, "예약 키로 갱신하려는 구 API 요청 거부"와 "정상 구·신 로그 공존"을 별도 테스트로 둔다.
+- `Player.user` 칼럼과 계정당 유일 제약은 PR 10a에서 추가한다(2.3 모델의 `user`는 PR 10a 시점 칼럼). PR 1~8에서 이벤트 가입 경로는 바꾸지 않는다.
+
 ## 6. 위험과 오너가 정할 선택지
 
 ### 6.1 위험
@@ -535,7 +570,7 @@ PR 6 통합 테스트(하나의 시나리오): 같은 닉네임 `Score` 중복 2
 | 다계정 도배 | 랭킹 품질 | 역할별 속도 제한, ban, flagged 검토 |
 | 공유 IP에서 정상 사용자가 제한됨 | 참여 저하 | 낮은 제한값, 429 안내, 지표 관찰 |
 | 상한 오탐 | 정상 고득점 누락 | 거부 대신 flagged + 검토 |
-| 구 클라이언트 캐시 | 전환 시 제출 실패 | 호환 경로 유지, 지표 기준 전환(PR 8) |
+| 구 클라이언트 캐시 | 전환 시 제출 실패 | 레거시 엔드포인트 유지(CSRF 대상 아님), 지표 기준 전환(PR 8) |
 | 구버전 코드로 롤백 시 flagged 노출 | 랭킹 오염 | 플래그 롤백 우선, 코드 롤백은 감수 가능할 때만 |
 | 백필이 배포 시간 초과 | 배포 실패 | 스테이징 측정, 관리 명령 분리 |
 | Vercel 프리뷰에서 쿠키 미전송 | 프리뷰 테스트 불가 | 프리뷰 제출 비활성 또는 스테이징 도메인 |
