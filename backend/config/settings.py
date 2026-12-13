@@ -87,6 +87,7 @@ DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": BASE_DIR / "db.sqlite3",
+        "TEST": {"NAME": os.environ.get("SQLITE_TEST_NAME")},
     }
 }
 if os.environ.get("DATABASE_URL"):

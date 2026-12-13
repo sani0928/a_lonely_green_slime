@@ -4,13 +4,12 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from secrets import token_urlsafe
 from threading import Barrier, Event
-from unittest import skipUnless
 from unittest.mock import patch
 from uuid import uuid4
 
 from django.contrib.auth import get_user_model
 from django.core.cache import caches
-from django.db import connection
+from django.db import OperationalError, connection
 from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.utils import timezone as django_timezone
 
@@ -19,7 +18,7 @@ from players.models import Player, PlayerCredential
 from playlogs.models import PlayLog
 
 from .models import Score, ScoreAttempt, ScoreRun
-from .services import MAX_SUBMISSION_BYTES, submit_score_run, update_player_best
+from .services import MAX_SUBMISSION_BYTES, update_player_best
 from .views import ScoreRunIssueThrottle, ScoreRunSubmitThrottle
 
 
@@ -355,7 +354,7 @@ def create_run(credential, *, expired=False):
     )
 
 
-@override_settings(
+RUN_API_SETTINGS = dict(
     CSRF_TRUSTED_ORIGINS=[FRONTEND_ORIGIN],
     SCORES_NEW_PATH_ENABLED=True,
     SCORES_LEGACY_WRITES=True,
@@ -369,6 +368,9 @@ def create_run(credential, *, expired=False):
         },
     },
 )
+
+
+@override_settings(**RUN_API_SETTINGS)
 class ScoreRunApiTests(TestCase):
     def setUp(self):
         caches["player_throttles"].clear()
@@ -683,6 +685,44 @@ class ScoreRunApiTests(TestCase):
         self.assertEqual((replay.status_code, replay.json()), (201, first.json()))
         self.assertEqual((outdated.status_code, outdated.json()), (400, {"code": "client_outdated"}))
 
+    def test_replay_after_a_day_does_not_refresh_but_fresh_submission_does(self):
+        run = create_run(self.credential)
+        first = self.submit(run)
+        self.assertEqual(first.status_code, 201)
+        before = PlayerCredential.objects.values().get()
+        player_before = Player.objects.values().get()
+        later = before["last_used_at"] + timedelta(days=1)
+        with patch("django.utils.timezone.now", return_value=later):
+            replay = self.submit(run)
+            self.assertEqual((replay.status_code, replay.json()), (201, first.json()))
+            self.assertNotIn(CREDENTIAL_COOKIE, replay.cookies)
+            self.assertEqual(PlayerCredential.objects.values().get(), before)
+            self.assertEqual(Player.objects.values().get(), player_before)
+            fresh = self.submit(create_run(self.credential))
+        self.assertEqual(fresh.status_code, 200)
+        self.assertEqual(fresh.cookies[CREDENTIAL_COOKIE].value, self.cookie)
+        self.assertEqual(Player.objects.get().last_seen_at, later)
+        credential = PlayerCredential.objects.get()
+        self.assertEqual(credential.last_used_at, later)
+        self.assertEqual(credential.expires_at, later + timedelta(days=180))
+
+    def test_claim_database_errors_propagate_without_a_receipt(self):
+        run = create_run(self.credential)
+
+        def fail_claim(execute, sql, params, many, context):
+            if sql.startswith('UPDATE "scores_scorerun" SET "status"'):
+                raise OperationalError("disk I/O error")
+            return execute(sql, params, many, context)
+
+        with connection.execute_wrapper(fail_claim):
+            with self.assertRaisesMessage(OperationalError, "disk I/O error"):
+                self.submit(run)
+        run.refresh_from_db()
+        self.assertEqual(run.status, ScoreRun.Status.ISSUED)
+        self.assertIsNone(run.receipt_status)
+        self.assertFalse(ScoreAttempt.objects.exists())
+        self.assertFalse(Score.objects.exists())
+
     def test_write_exception_rolls_back_claim_attempt_and_best_and_allows_same_request_retry(self):
         run = create_run(self.credential)
 
@@ -800,13 +840,19 @@ class ScoreVisibilityAndPlayLogTests(TestCase):
         self.assertEqual(PlayLog.objects.count(), 1)
 
 
-@skipUnless(connection.vendor == "postgresql", "PostgreSQL row-level concurrency test")
+@override_settings(**RUN_API_SETTINGS)
 class ConcurrentScoreRunTests(TransactionTestCase):
     def setUp(self):
+        if connection.vendor == "sqlite" and connection.is_in_memory_db():
+            self.skipTest("Set SQLITE_TEST_NAME to a temporary SQLite file to test writer contention.")
+        caches["player_throttles"].clear()
         self.player = Player.objects.create(public_tag="RACE01")
-        self.credential, _ = create_device(self.player)
+        self.credential, self.cookie = create_device(self.player)
 
-    def parallel_submit(self, requests, *, synchronize_at):
+    def parallel_submit(self, requests, *, synchronize_at=None):
+        # SQLite has one writer. Both requests must synchronize before either claims a run.
+        if not synchronize_at or connection.vendor == "sqlite":
+            synchronize_at = 'UPDATE "scores_scorerun" SET "status"'
         synchronized = Event()
         barrier = Barrier(2, action=synchronized.set, timeout=10)
 
@@ -818,35 +864,67 @@ class ConcurrentScoreRunTests(TransactionTestCase):
         def submit(request):
             run, score = request
             try:
+                browser = Client(
+                    enforce_csrf_checks=True, raise_request_exception=False, HTTP_ORIGIN=FRONTEND_ORIGIN
+                )
+                csrf = browser.get("/api/players/csrf/", secure=True).json()["csrf_token"]
+                browser.cookies[CREDENTIAL_COOKIE] = self.cookie
                 with connection.execute_wrapper(synchronize):
-                    return submit_score_run(run.pk, self.player, score_submission(run.pk, score))
+                    response = browser.post(
+                        submission_url(run.pk), score_submission(run.pk, score),
+                        content_type="application/json", secure=True, HTTP_X_CSRFTOKEN=csrf,
+                    )
+                return response
             finally:
                 connection.close()
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             result = list(executor.map(submit, requests, timeout=20))
         self.assertTrue(synchronized.is_set(), "Both transactions must reach the write barrier.")
-        return result
+        self.assertFalse(
+            any(response.status_code >= 500 for response in result),
+            [(r.status_code, r.exc_info and r.exc_info[1]) for r in result],
+        )
+        return [(response.status_code, response.json()) for response in result]
 
     def test_parallel_same_run_returns_same_committed_receipt(self):
         run = create_run(self.credential)
-        first, second = self.parallel_submit(
-            [(run, 120), (run, 120)], synchronize_at='UPDATE "scores_scorerun" SET "status"'
-        )
+        first, second = self.parallel_submit([(run, 120), (run, 120)])
         self.assertEqual(first, second)
         self.assertEqual(first[0], 201)
+        run.refresh_from_db()
+        self.assertEqual(first, (run.receipt_status, run.receipt_body))
         self.assertEqual(ScoreAttempt.objects.count(), 1)
         self.assertEqual(Score.objects.count(), 1)
 
-    def test_parallel_same_run_with_different_payloads_accepts_only_one(self):
+    def test_parallel_expired_run_returns_same_committed_rejection(self):
+        run = create_run(self.credential, expired=True)
+        first, second = self.parallel_submit([(run, 120), (run, 120)])
+        self.assertEqual(first, second)
+        self.assertEqual((first[0], first[1]["code"]), (410, "run_expired"))
+        run.refresh_from_db()
+        self.assertEqual(first, (run.receipt_status, run.receipt_body))
+        self.assertEqual(run.status, ScoreRun.Status.REJECTED)
+        self.assertFalse(ScoreAttempt.objects.exists())
+        self.assertFalse(Score.objects.exists())
+
+    def assert_one_accepted_submission(self, expected_status):
         run = create_run(self.credential)
-        results = self.parallel_submit(
-            [(run, 120), (run, 200)], synchronize_at='UPDATE "scores_scorerun" SET "status"'
-        )
-        self.assertCountEqual([code for code, _ in results], [201, 409])
-        accepted = next(body for code, body in results if code == 201)
+        results = self.parallel_submit([(run, 120), (run, 200)])
+        self.assertCountEqual([code for code, _ in results], [expected_status, 409])
+        self.assertIn((409, {"code": "run_already_submitted"}), results)
+        accepted = next(body for code, body in results if code == expected_status)
+        run.refresh_from_db()
+        self.assertEqual((run.receipt_status, run.receipt_body), (expected_status, accepted))
         self.assertEqual(ScoreAttempt.objects.get().score, accepted["score"])
         self.assertEqual(Score.objects.get().score, accepted["score"])
+
+    def test_parallel_same_run_with_different_payloads_accepts_only_one(self):
+        self.assert_one_accepted_submission(201)
+
+    def test_parallel_same_run_with_different_payloads_updates_existing_best_once(self):
+        Score.objects.create(player=self.player, nickname=self.player.display_name, score=100)
+        self.assert_one_accepted_submission(200)
 
     def test_parallel_runs_create_one_player_best_and_keep_the_higher_score(self):
         runs = [create_run(self.credential), create_run(self.credential)]

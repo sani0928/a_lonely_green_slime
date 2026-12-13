@@ -112,7 +112,9 @@ jobs:
           cache-dependency-path: backend/requirements.txt
       - run: python -m pip install -r requirements.txt
       - run: python manage.py check
-      - name: Test with SQLite
+      - name: Test with file-backed SQLite
+        env:
+          SQLITE_TEST_NAME: ${{ runner.temp }}/ranking-test.sqlite3
         run: python manage.py test
       - name: Test with PostgreSQL
         env:

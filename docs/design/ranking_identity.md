@@ -293,7 +293,7 @@ D3의 추천은 **쿠키 + 명시적 CSRF 토큰 전달**이다.
 | 4 | run `issued`, 정합성 위반(클리어·시간, 3.3) | 422 `clear_mismatch` / `time_exceeds_wall_clock` | run: `rejected`, reason, evidence, digest, 영수증 |
 | 5 | run `issued`, 통과 | 201(최고점 신규) / 200 | run: `accepted`, digest, 영수증 · attempt(`accepted`) · 로그 · 최고점 |
 | 6 | run `issued`, 상한·로그 정합성 위반 | 200, `run_status=flagged` | run: `flagged`, reason, evidence, digest, 영수증 · attempt(`flagged`) · 로그(있으면) · 최고점 반영 없음 |
-| 7 | run 이미 결정됨, 같은 digest | 저장된 `receipt_status` | 없음. 저장된 `receipt_body`를 돌려주되 `run_status`만 현재 run 상태로 갱신(관리자 판정 반영) |
+| 7 | run 이미 결정됨, 같은 digest | 저장된 `receipt_status` | 없음. 저장된 `receipt_body`를 돌려주되 응답의 `run_status`만 현재 run 상태로 갱신(관리자 판정 반영). Player와 자격 증명의 사용 시각·만료를 갱신하지 않고 쿠키도 재발행하지 않음 |
 | 8 | run 이미 결정됨, 다른 digest | 409 `run_already_submitted` | 없음 |
 
 - 3·4·5·6은 **조건부 UPDATE로 run을 소비**한다: `ScoreRun.objects.filter(id=run_id, player=request.player, status="issued").update(status=..., decided_at=now, reason_code=..., evidence=..., request_digest=..., receipt_status=..., receipt_body=...)`. 판정(상태·사유·evidence)은 UPDATE 전에 계산한다(입력은 본문과 run 행뿐). 영향받은 행이 0이면 run을 다시 읽어 2·7·8로 보낸다. 1이면 같은 트랜잭션 안에서 attempt·로그·최고점을 처리한 뒤 그 결과(`created`/`updated`/`kept`, 201/200)로 영수증(`receipt_status`, `receipt_body`)을 채우고 커밋한다. 재시도 요청은 커밋된 영수증만 본다. 조건부 UPDATE는 SQLite에서도 원자적이며, `select_for_update()`(SQLite에서 무효)에 의존하지 않는다.
@@ -301,7 +301,8 @@ D3의 추천은 **쿠키 + 명시적 CSRF 토큰 전달**이다.
 - 5·6에서 attempt·로그·최고점 쓰기 중 예외가 나면 트랜잭션 전체가 롤백되어 run은 `issued`로 남고, 클라이언트는 같은 본문으로 재시도할 수 있다.
 - 최고점(5만): `Score.objects.get_or_create(player=p, defaults={"score": new, "nickname": p.display_name})`. Django 내장 `get_or_create`는 경쟁 삽입의 `IntegrityError`를 자체 savepoint로 잡고 다시 읽는다(부분 유니크 제약이 근거). 새로 만들었으면 `created`. 아니면 `Score.objects.filter(player=p, score__lt=new).update(score=new, last_played_at=now)`의 영향 행 수로 `updated`/`kept`를 정하고, `kept`면 `filter(player=p).update(last_played_at=now)`로 활동 시각만 갱신한다(`update()`는 `auto_now`를 적용하지 않으므로 명시). `last_played_at`의 의미는 지금과 같이 "마지막으로 accepted 판을 제출한 시각"이다.
 - 응답(영수증 본문): `{player_id, public_tag, display_name, nickname(=display_name), score, status: created|updated|kept|null, run_status: accepted|flagged|rejected, code?}`. flagged·rejected는 `status=null`.
-- 동시성 테스트는 PostgreSQL에서만 의미가 있으므로 PR 3a에서 CI Django 잡에 PostgreSQL 서비스를 추가한다(동일 run 병렬 제출, 같은 Player 다른 run 병렬 제출과 최초 최고점 경쟁, 저장 중 예외 후 재시도, 만료·거부 후 재시도, 정상 저장 후 응답 유실 재시도, 관리자 판정 후 재시도).
+- SQLite에서 두 트랜잭션이 먼저 읽고 동시에 쓰기 잠금으로 전환하면 한쪽이 실패할 수 있다. PR 3a는 run을 소비하는 조건부 UPDATE를 트랜잭션의 첫 쿼리로 실행한다. 만료 여부는 UPDATE의 `CASE`에서 같은 기준 시각으로 계산한다. 그 뒤 run을 읽어 소비 결과에 따라 영수증을 저장하거나 기존 판정을 반환한다.
+- CI는 파일 기반 SQLite(`SQLITE_TEST_NAME`에 임시 테스트 DB 경로 지정)와 PostgreSQL 양쪽에서 별도 연결로 동일 run과 같은 Player의 다른 run을 병렬 제출한다. SQLite는 run 소비 직전, PostgreSQL은 run 소비 또는 최고점 생성·갱신 직전에 두 요청을 동기화한다. 저장 중 예외, 만료·거부, 정상 저장 후 응답 유실, 관리자 판정 후 재시도도 검증한다.
 
 ### 3.3 입력·시간·점수 검사
 

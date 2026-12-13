@@ -1,5 +1,6 @@
 import json
 import re
+from dataclasses import dataclass
 from hashlib import sha256
 from sys import float_info
 from uuid import UUID
@@ -7,7 +8,7 @@ from uuid import UUID
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.db import transaction
-from django.db.models import Value
+from django.db.models import Case, Value, When
 from django.db.models.functions import Greatest
 from django.utils import timezone
 
@@ -85,44 +86,54 @@ def update_player_best(player, score, played_at):
     return "kept", best_query.values_list("score", flat=True).get()
 
 
+@dataclass(frozen=True)
+class SubmissionResult:
+    status: int
+    body: dict
+    replayed: bool = False
+
+
 def _replay_or_conflict(run, digest):
     if run.request_digest != digest:
-        return 409, {"code": "run_already_submitted"}
-    return run.receipt_status, {**run.receipt_body, "run_status": run.status}
+        return SubmissionResult(409, {"code": "run_already_submitted"})
+    return SubmissionResult(
+        run.receipt_status, {**run.receipt_body, "run_status": run.status}, replayed=True
+    )
 
 
 @transaction.atomic
-def submit_score_run(run_id, player, submission):
+def submit_score_run(run_id, player, submission) -> SubmissionResult:
     encoded = json.dumps(submission, sort_keys=True, separators=(",", ":"), allow_nan=False)
     digest = sha256(encoded.encode("utf-8")).hexdigest()
     owned_run = ScoreRun.objects.filter(pk=run_id, player=player)
-    run = owned_run.first()
-    if run is None:
-        return 404, {"code": "run_not_found"}
-    if run.status != ScoreRun.Status.ISSUED:
-        return _replay_or_conflict(run, digest)
-
     minimum = _version_parts(settings.SCORES_MIN_CLIENT_VERSION)
     if minimum is None:
         raise ImproperlyConfigured("SCORES_MIN_CLIENT_VERSION must be a dotted numeric version.")
-    if _version_parts(submission["client_version"]) < minimum:
-        return 400, {"code": "client_outdated"}
 
+    # Make the claim the first SQL statement. Two deferred SQLite transactions
+    # cannot both upgrade a shared read lock to a writer, even with a busy timeout.
     now = timezone.now()
-    expired = run.expires_at <= now
-    run_status = ScoreRun.Status.REJECTED if expired else ScoreRun.Status.ACCEPTED
-    consumed = owned_run.filter(status=ScoreRun.Status.ISSUED).update(
-        status=run_status,
-        decided_at=now,
-        reason_code="expired" if expired else "",
-        request_digest=digest,
-        client_version=submission["client_version"],
-    )
+    consumed = 0
+    if _version_parts(submission["client_version"]) >= minimum:
+        consumed = owned_run.filter(status=ScoreRun.Status.ISSUED).update(
+            status=Case(
+                When(expires_at__lte=now, then=Value(ScoreRun.Status.REJECTED)),
+                default=Value(ScoreRun.Status.ACCEPTED),
+            ),
+            reason_code=Case(When(expires_at__lte=now, then=Value("expired")), default=Value("")),
+            decided_at=now,
+            request_digest=digest,
+            client_version=submission["client_version"],
+        )
+
+    run = owned_run.first()
+    if run is None:
+        return SubmissionResult(404, {"code": "run_not_found"})
     if not consumed:
-        concurrent_run = owned_run.first()
-        if concurrent_run is None:
-            return 404, {"code": "run_not_found"}
-        return _replay_or_conflict(concurrent_run, digest)
+        # A higher minimum version must not invalidate an earlier receipt.
+        if run.status == ScoreRun.Status.ISSUED:
+            return SubmissionResult(400, {"code": "client_outdated"})
+        return _replay_or_conflict(run, digest)
 
     receipt = {
         "player_id": str(player.pk),
@@ -131,9 +142,9 @@ def submit_score_run(run_id, player, submission):
         "nickname": player.display_name,
         "score": submission["score"],
         "status": None,
-        "run_status": run_status,
+        "run_status": run.status,
     }
-    if expired:
+    if run.status == ScoreRun.Status.REJECTED:
         receipt["code"] = "run_expired"
         receipt_status = 410
     else:
@@ -150,4 +161,4 @@ def submit_score_run(run_id, player, submission):
         receipt_status = 201 if best_status == "created" else 200
 
     owned_run.update(receipt_status=receipt_status, receipt_body=receipt)
-    return receipt_status, receipt
+    return SubmissionResult(receipt_status, receipt)

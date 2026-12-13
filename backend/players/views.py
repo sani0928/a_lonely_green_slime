@@ -103,6 +103,7 @@ class PlayerAPIView(APIView):
     renderer_classes = (JSONRenderer,)
     paused_methods = ()
     requires_new_path = False
+    refresh_credential_on_success = True
 
     @method_decorator(never_cache)
     def dispatch(self, request, *args, **kwargs):
@@ -127,6 +128,7 @@ class PlayerAPIView(APIView):
         response = super().finalize_response(request, response, *args, **kwargs)
         if (
             200 <= response.status_code < 300
+            and self.refresh_credential_on_success
             and not settings.SCORES_WRITES_PAUSED
             and request.method != "DELETE"
             and request.auth is not None
