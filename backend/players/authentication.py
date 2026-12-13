@@ -58,11 +58,12 @@ class PlayerCredentialAuthentication(BaseAuthentication):
         )
         if credential is None or not compare_digest(credential.secret_hash, hash_secret(secret)):
             raise AuthenticationFailed({"code": "credential_invalid"})
-        if credential.revoked_at is not None:
-            raise AuthenticationFailed({"code": "credential_invalid"})
-        # For a correctly identified banned Player, 403 also prevents client reissuance on 401.
+        # Only after proof of possession: 403 prevents automatic reissuance,
+        # even when a moderator has also revoked this device.
         if credential.player.is_banned:
             raise PermissionDenied({"code": "player_banned"})
+        if credential.revoked_at is not None:
+            raise AuthenticationFailed({"code": "credential_invalid"})
         if credential.expires_at <= timezone.now():
             raise AuthenticationFailed({"code": "credential_expired"})
         return credential.player, credential
