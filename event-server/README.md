@@ -63,6 +63,51 @@ before resuming. Missing fields with legacy defaults can migrate. If the state
 still fails validation, the original envelope is preserved in
 `event:finalize:failed` as a checkpoint and the run returns `save_failed`.
 
+#### Verify S3b on develop with admission closed
+
+1. Record the active **develop** Node image digest, commit, writer flag and
+   time. Check Django's `EVENT_AUTHORITATIVE_CORE_READY=0` and HTTP 200 with
+   `authoritative_ready=false` from both the develop Django and frontend
+   `/api/events/current/` endpoints before and after the check. Keep admission
+   closed throughout. Do not use a signed-in session or request entry or resume.
+2. Run the exact S3b image as an isolated job with no public route. Supply
+   `EVENT_TEST_REDIS_URL` pointing exclusively to an empty, disposable Redis.
+   Never target the shared game database. Startup scans all run keys and
+   retries pending results. The tests use synthetic runs, local tickets and
+   loopback finalization. From `/app/event-server` run
+   `node --test server.test.js` and require zero failures and **zero skips**.
+3. Check the restart test for a real gzip/Base64 v2 write, a fresh process
+   reading it with v2 enabled, unchanged state and input sequence, and the
+   original sparse v1 in the failure hash. The startup test runs with v2
+   disabled, restores a v2 run, writes v1 and checks the frozen S3a reader.
+   The Redis round trip compares the next tick with uninterrupted execution.
+   Keep test names, counts, time and image identity. Discard the test Redis.
+4. Record this as image verification only. The tests override writer flags in
+   child processes. A passing test or `/health` response cannot establish the
+   live writer version. For a separately approved develop switch, keep Django
+   closed, wait out outstanding tickets (currently 60 seconds), check active
+   runs, pending finalizations and run keys are empty, then verify the active
+   S3b deployment and its v2 setting.
+5. To check the effective flag without a test override, use that image and
+   writer setting in a private job with a fresh disposable `EVENT_REDIS_URL`,
+   a loopback mock finalize API and a test-only secret. Seed one synthetic
+   v1 envelope via `persistGame(redis, game, 1)` with a unique run ID, no held
+   keys and no reconnect deadline. Use an unfinished 150-tick core, a nonzero
+   input sequence, a distant coin and a recent start time.
+   Start `node server.js`. Startup recovery itself saves a paused checkpoint.
+   Within the 30-second reconnect grace, check the saved version is 2 and
+   the sequence and RNG match. Stop the process and restart against that same
+   isolated database, requiring a newer `savedAt` with identical decompressed
+   state. Repeat with the S3a image and v1 writes, requiring v1 and matching
+   canonical state. Stop each process before starting the next. Complete the
+   sequence within the original grace period, which restarts do not renew.
+   Check for zero failed and pending finalizations and discard the test
+   data. This exercises the writer without creating any tickets. The live
+   service's own persisted bytes remain unobserved while it has no runs.
+   On failure keep S4a on hold, restore v1 writes on S3b or roll back to
+   S3a, and recheck both admission endpoints.
+   Never inject a test ticket or checkpoint into the shared service.
+
 ## Read-only v1 inventory
 
 From the event server directory, run `node scan-checkpoints.js` with

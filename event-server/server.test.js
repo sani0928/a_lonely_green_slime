@@ -268,6 +268,68 @@ test("startup saves abandoned runs and restores the input sequence for returning
   assert.deepEqual(JSON.parse(await redis.get("event:finalize:saved:" + replayed)), { score: 720 });
 });
 
+for (const version of [2, 3]) {
+  test(`v${version} recovery keeps coin values, the latest release and two-tick snapshots`, {
+    skip: redisUrl ? false : "Set EVENT_TEST_REDIS_URL to a test Redis database",
+    timeout: 20_000,
+  }, async (t) => {
+    const redis = createClient({ url: redisUrl });
+    await redis.connect();
+    const runId = randomUUID();
+    const ticket = randomUUID();
+    let server, socket;
+    t.after(async () => {
+      await server?.stop();
+      socket?.terminate();
+      await redis.del([runKey(runId), "event:ticket:" + ticket]);
+      await redis.hDel("event:finalize:failed", runId);
+      await redis.close();
+    });
+
+    const core = new EventGameCore("coin-input");
+    for (const value of [10, 30, 50, 100]) core.spawnCoin(100 + value, 200, value);
+    await persistGame(redis, {
+      core, runId, lastInputSequence: 41, checkpointRevision: 0, startedAt: Date.now(),
+      pauseUsed: false, reconnectUntil: 0,
+    }, 2);
+    server = await startServer(t, {
+      ...process.env, PORT: "0", EVENT_REDIS_URL: redisUrl, EVENT_ALLOWED_ORIGIN: "",
+      EVENT_FINALIZE_URL: "http://127.0.0.1:1/", EVENT_INTERNAL_SECRET: "integration-key",
+      EVENT_CHECKPOINT_WRITE_V2: "1", EVENT_CHECKPOINT_WRITE_V3: version === 3 ? "1" : "0",
+    });
+    await redis.set("event:ticket:" + ticket, JSON.stringify({ run_id: runId, seed: core.seed, resume: true }), { EX: 60 });
+    socket = new WebSocket("ws://127.0.0.1:" + server.port);
+    const states = [];
+    socket.on("message", raw => {
+      const packet = JSON.parse(raw);
+      if (packet.type === "state") states.push(packet.state);
+    });
+    await once(socket, "open");
+    socket.send(JSON.stringify({ type: "auth", ticket }));
+    const [raw] = await once(socket, "message");
+    const ready = JSON.parse(raw);
+    assert.equal(ready.type, "ready");
+    assert.equal(ready.last_input_sequence, 41);
+    assert.deepEqual(ready.state.coins, core.coins);
+    for (const [sequence, right] of [[42, true], [43, false], [42, true]]) {
+      socket.send(JSON.stringify({ type: "input", sequence, keys: { right } }));
+    }
+    const saved = await waitFor(async () => {
+      const envelope = JSON.parse(await redis.get(runKey(runId)));
+      return envelope?.lastInputSequence === 43 && states.length >= 3 && envelope;
+    });
+    const state = JSON.parse(gunzipSync(Buffer.from(saved.stateGzip, "base64")));
+    assert.equal(state.version, version);
+    assert.equal(state.inputMask, 0);
+    assert.deepEqual(state.coins, core.coins);
+    for (let i = 1; i < states.length; i++) {
+      assert.equal(Math.round((states[i].elapsed - states[i - 1].elapsed) * 1000), 100);
+      assert.deepEqual(states[i].coins, core.coins);
+      assert.equal(states[i].score, 0);
+    }
+  });
+}
+
 test("default writer upgrades recoverable v1, preserves sparse originals and restarts on v2", {
   skip: redisUrl ? false : "Set EVENT_TEST_REDIS_URL to a test Redis database",
   timeout: 30_000,
