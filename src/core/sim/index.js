@@ -3,7 +3,7 @@ import { enemySpeedFactorAt } from "../enemyRules.js";
 import { createSeededRandom } from "../rng.js";
 import { createRunState } from "../runState.js";
 import { applyUpgradeChoice } from "../upgradeRules.js";
-import { canonicalV1, canonicalV2 } from "./canonical.js";
+import { canonicalV1, canonicalV2, canonicalV3 } from "./canonical.js";
 import { checkpoint, decodeInput, readCheckpoint, restoreState } from "./checkpoint.js";
 import { ENGINE_VERSION } from "./compat.js";
 import { SimulationRules } from "./step.js";
@@ -35,7 +35,7 @@ export class Simulation extends SimulationRules {
     super();
     if (mode !== "regular" && mode !== "event") throw new Error(`Unsupported simulation mode: ${mode}`);
     this.#mode = mode;
-    if (![1, ENGINE_VERSION].includes(engineVersion)) throw new Error("Unsupported engine version");
+    if (![1, 2, ENGINE_VERSION].includes(engineVersion)) throw new Error("Unsupported engine version");
     this.#engine = engineVersion;
     this.#balance = balance === BALANCE || balance === S3_BALANCE ? balance : deepFreeze(structuredClone(balance));
     this.#hash = balanceHash(this.balance);
@@ -61,14 +61,14 @@ export class Simulation extends SimulationRules {
     this.finished = false;
     this.pendingChoice = null;
     this.attackUpgradeCount = 0;
-    if (this.engineVersion === 2) this.nextShooterSpawnTick = null;
+    if (this.engineVersion >= 2) this.nextShooterSpawnTick = null;
     if (saved) {
       restoreState(this, saved.state);
       this.#tick = saved.state.tick;
       this.#transition = saved.transition;
-      if (this.engineVersion === 2) {
+      if (this.engineVersion >= 2) {
         this.elapsed = this.gameTick / this.balance.TICK_HZ;
-        if (restored.version === 3) {
+        if (restored.version >= 3) {
           this.nextShooterSpawnTick = saved.state.nextShooterSpawnTick;
         } else {
           // S3 stored unscaled speed. Freeze its effective value once, without
@@ -78,6 +78,14 @@ export class Simulation extends SimulationRules {
             if (!Number.isFinite(enemy.speed)) throw new Error("Invalid event checkpoint enemy speed");
             enemy.speed = Math.round(enemy.speed * factor);
           }
+        }
+      }
+      if (this.engineVersion === 3 && restored.version < 4) {
+        // Old coins have no birth time. Start their lifetime at the restore boundary.
+        for (const coin of this.coins) coin.spawnTick = this.gameTick;
+        for (const enemy of this.enemies) {
+          delete enemy.knockbackUntil;
+          enemy.knockbackUntilTick = 0;
         }
       }
       if (this.finished) this.#endReason = this.internalReason() ?? "wallclock";
@@ -165,6 +173,9 @@ export class Simulation extends SimulationRules {
     };
   }
 
-  serialize() { return structuredClone(checkpoint(this, this.engineVersion === 1 ? 2 : 3)); }
-  canonical() { return this.engineVersion === 1 ? canonicalV1(this) : canonicalV2(this); }
+  serialize() { return structuredClone(checkpoint(this, this.engineVersion + 1)); }
+  canonical() {
+    if (this.engineVersion === 3) return canonicalV3(this);
+    return this.engineVersion === 1 ? canonicalV1(this) : canonicalV2(this);
+  }
 }

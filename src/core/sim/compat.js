@@ -1,7 +1,10 @@
-export const ENGINE_VERSION = 2;
+export const ENGINE_VERSION = 3;
 
 // Directional. Changing the default balance must not silently widen this list.
 const compatible = [
+  { fromEngine: 1, fromHash: "legacy-v1", toEngine: 3, toHash: "a2318cfa02611187" },
+  { fromEngine: 1, fromHash: "d744d975ef4c4895", toEngine: 3, toHash: "a2318cfa02611187" },
+  { fromEngine: 2, fromHash: "a2318cfa02611187", toEngine: 3, toHash: "a2318cfa02611187" },
   { fromEngine: 1, fromHash: "legacy-v1", toEngine: 1, toHash: "d744d975ef4c4895" },
   { fromEngine: 1, fromHash: "legacy-v1", toEngine: 2, toHash: "a2318cfa02611187" },
   { fromEngine: 1, fromHash: "d744d975ef4c4895", toEngine: 2, toHash: "a2318cfa02611187" },

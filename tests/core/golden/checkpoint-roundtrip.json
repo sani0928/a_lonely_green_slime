@@ -43,5 +43,10 @@
     "commands": []
   },
   "hash": "c7dc1dca1cb6414b4cbc7e93d85f250f18e36c4d3ccdcaa8169c46e9ce5bc8da",
-  "traceHash": "06a53cb3034d110c44bef06beecc95c3f15d4a6207fd6fcb7542bf7dd7c381d7"
+  "traceHash": "06a53cb3034d110c44bef06beecc95c3f15d4a6207fd6fcb7542bf7dd7c381d7",
+  "s4b": {
+    "seed": "s4a-checkpoint-roundtrip-0",
+    "hash": "d4ed7f57d915519e0a7a11059887cdb9a5eb1ce73cf56e6add319bc807d02167",
+    "traceHash": "ae1583ce96fdbf376a6978e2a96f983d766b07d45184f3d26f605a6567da21aa"
+  }
 }
