@@ -5,6 +5,7 @@ import { WebSocketServer } from "ws";
 import { BALANCE, TICK_HZ } from "../src/core/balance.js";
 import { persistGame, restoreCheckpoint } from "./checkpoint-store.js";
 import { EventGameCore } from "./game-core.js";
+import { clearInput, flushInput, receiveInput } from "./input.js";
 import { createResultStore } from "./result-store.js";
 
 function loadLocalEnv(filename, inheritedKeys) {
@@ -27,7 +28,7 @@ const redisUrl = process.env.EVENT_REDIS_URL || process.env.REDIS_URL;
 const finalizeUrl = process.env.EVENT_FINALIZE_URL;
 const internalSecret = process.env.EVENT_INTERNAL_SECRET;
 const tickMs = 1000 / TICK_HZ;
-const snapshotMs = 100;
+const ticksPerSnapshot = Math.max(1, Math.round(TICK_HZ / 10));
 const stateSaveMs = 1000;
 const reconnectMs = 30_000;
 const maxPlayMs = BALANCE.modes.event.maxSeconds * 1000;
@@ -98,7 +99,7 @@ function disconnectGame(game) {
 
 function waitForReconnect(game, until) {
   game.paused = true;
-  game.core.setInput({});
+  clearInput(game);
   game.reconnectUntil = until;
   const remaining = game.reconnectUntil - Date.now();
   if (remaining <= 0) return finishGame(game, { reason: "reconnect_expired" });
@@ -144,10 +145,11 @@ async function restoreGame(ticket, recovering = false) {
     reconnectUntil: Number(restored?.reconnectUntil) || 0,
     startedAt: Number(restored?.startedAt) || ticket.started_at_ms || Date.now(),
     lastInputSequence: Number(restored?.lastInputSequence) || 0,
+    lastInputAt: -Infinity,
+    pendingInput: null,
     sockets: new Set(),
     paused: true,
     lastSavedAt: Date.now(),
-    lastSnapshotAt: 0,
     checkpointRevision: 0,
   };
   if (!restored) await persistGame(redis, game, checkpointVersion);
@@ -165,6 +167,9 @@ async function restoreGame(ticket, recovering = false) {
 }
 
 function startGameClock(game) {
+  // Send on the first callback, then every two at 20 Hz. Comparing Date.now()
+  // against 100 ms can turn two slightly early ticks (99 ms) into a 150 ms gap.
+  let ticksUntilSnapshot = 1;
   game.timer = setInterval(() => {
     const now = Date.now();
     // Event timing is wall-clock based. UI pauses and reconnect grace periods
@@ -173,13 +178,15 @@ function startGameClock(game) {
       finishGame(game, { reason: "wallclock" });
       return;
     }
+    flushInput(game, now);
     if (!game.paused) game.core.tick();
     if (game.core.finished) {
       finishGame(game);
       return;
     }
-    if (now - game.lastSnapshotAt >= snapshotMs) {
-      game.lastSnapshotAt = now;
+    ticksUntilSnapshot -= 1;
+    if (ticksUntilSnapshot === 0) {
+      ticksUntilSnapshot = ticksPerSnapshot;
       broadcast(game, { type: "state", state: game.core.snapshot() });
     }
     if (now - game.lastSavedAt >= stateSaveMs) {
@@ -253,7 +260,7 @@ wss.on("connection", (socket, request) => {
         return;
       }
       clearTimeout(game.reconnectTimer);
-      game.core.setInput({});
+      clearInput(game);
       game.paused = false;
       if (game.reconnectUntil) {
         game.reconnectUntil = 0;
@@ -271,14 +278,7 @@ wss.on("connection", (socket, request) => {
         if (game.finalizing) return;
         try {
           const input = JSON.parse(inputRaw.toString());
-          const now = Date.now();
-          if (input.type === "input" && now - (game.lastInputAt || 0) >= 20) {
-            if (!Number.isSafeInteger(input.sequence) || input.sequence <= game.lastInputSequence) return;
-            if (!input.keys || Object.keys(input.keys).some((key) => !["up", "down", "left", "right"].includes(key) || typeof input.keys[key] !== "boolean")) return;
-            game.lastInputAt = now;
-            game.lastInputSequence = input.sequence;
-            game.core.setInput(input.keys);
-          }
+          if (input.type === "input") receiveInput(game, input, Date.now());
           if (input.type === "choice" && typeof input.choice === "string") {
             game.core.choose(input.choice);
           }

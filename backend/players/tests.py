@@ -166,6 +166,24 @@ class PlayerApiTests(TestCase):
         self.assertFalse(PlayerNameChange.objects.exists())
         self.assertIsNone(PlayerCredential.objects.get().revoked_at)
 
+    def test_admin_ban_takes_precedence_over_revocation_only_after_verifying_secret(self):
+        self.create()
+        player = Player.objects.get()
+        legacy = Player.objects.create(public_tag="OLD123", is_legacy=True)
+        PlayerCredential.objects.update(revoked_at=NOW)
+        self.assert_auth_error(self.get_me(), "credential_invalid")
+        self.client.force_login(get_user_model().objects.create_superuser(username="moderator"))
+        response = self.client.post("/admin/players/player/", {
+            "action": "ban_selected", "_selected_action": [str(player.pk), str(legacy.pk)],
+        })
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(Player.objects.filter(is_banned=True).count(), 2)
+        self.assertEqual(Player.objects.get(legacy_modified=True).pk, legacy.pk)
+        banned = self.get_me()
+        self.assertEqual((banned.status_code, banned.json()), (403, {"code": "player_banned"}))
+        self.browser.cookies[CREDENTIAL_COOKIE] = f"{PlayerCredential.objects.get().pk}.{'!' * 43}"
+        self.assert_auth_error(self.get_me(), "credential_invalid")
+
     def test_revoke_deletes_cookie_and_revokes_only_the_current_device(self):
         issued = self.create()
         cookie_value = issued.cookies[CREDENTIAL_COOKIE].value
@@ -208,6 +226,7 @@ class PlayerApiTests(TestCase):
     @override_settings(STATICFILES_STORAGE="django.contrib.staticfiles.storage.StaticFilesStorage")
     def test_admin_can_force_revoke_without_access_to_the_secret_hash(self):
         self.create()
+        Player.objects.update(is_legacy=True)
         credential = PlayerCredential.objects.get()
         admin = get_user_model().objects.create_superuser(username="player-admin", password="test")
         self.client.force_login(admin)
@@ -224,6 +243,7 @@ class PlayerApiTests(TestCase):
         credential.refresh_from_db()
         self.assertIsNotNone(credential.revoked_at)
         self.assertEqual(credential.revoke_reason, "admin_revoked")
+        self.assertTrue(Player.objects.get().legacy_modified)
         self.assert_auth_error(self.get_me(), "credential_invalid")
 
     def test_unsafe_methods_reject_missing_and_incorrect_csrf(self):
@@ -385,6 +405,18 @@ class PlayerApiTests(TestCase):
         self.assertEqual(self.create().status_code, 201)
         self.assertEqual(self.browser.get(CREATE_URL, secure=True).status_code, 405)
         self.assertEqual(self.create().status_code, 429)
+
+    @override_settings(REST_FRAMEWORK={**settings.REST_FRAMEWORK, "NUM_PROXIES": 0})
+    @patch.object(PlayerCreateThrottle, "rate", "1/hour", create=True)
+    def test_untrusted_forwarded_headers_cannot_reset_the_peer_limit(self):
+        def issue(peer, forwarded):
+            return self.unsafe(
+                self.browser.post, CREATE_URL, {}, REMOTE_ADDR=peer, HTTP_X_FORWARDED_FOR=forwarded
+            )
+
+        self.assertEqual(issue("192.0.2.1", "203.0.113.1").status_code, 201)
+        self.assertEqual(issue("192.0.2.1", "203.0.113.2").status_code, 429)
+        self.assertEqual(issue("192.0.2.2", "203.0.113.1").status_code, 201)
 
     @patch("players.views.generate_public_tag", side_effect=["111111", "222222"])
     def test_public_tag_collision_retries_without_reusing_an_existing_player(self, generate_tag):

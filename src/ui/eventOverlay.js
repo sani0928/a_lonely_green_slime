@@ -1,4 +1,7 @@
-import { acceptEventConsent, completeEventSignup, createEventEntry, getEventLeaderboard, getEventStatus, googleEventLogin } from "../api/eventApi.js";
+import {
+  acceptEventConsent, completeEventSignup, createEventEntry, eventReturnPath,
+  getEventLeaderboard, googleEventLogin, googleEventLogout, localGoogleLogin,
+} from "../api/eventApi.js";
 import { getLocale, t } from "../i18n.js";
 
 let overlay;
@@ -16,7 +19,12 @@ function ensureOverlay() {
       <p id="event-status-text" class="overlay-score"></p>
       <div id="event-signup-row" class="field-row" hidden><input id="event-nickname-input" maxlength="32" /><button id="event-signup-btn" class="primary-btn"></button></div>
       <label id="event-consent-row" class="event-consent-row" hidden><input id="event-consent" type="checkbox" /><span id="event-consent-label"></span></label>
-      <div class="event-overlay-actions"><button id="event-login-btn" class="primary-btn"></button><button id="event-play-btn" class="primary-btn" hidden></button><button id="event-close-btn" class="secondary-btn"></button></div>
+      <div class="event-overlay-actions">
+        <button id="event-login-btn" class="primary-btn"></button>
+        <button id="event-play-btn" class="primary-btn" hidden></button>
+        <button id="event-logout-btn" class="secondary-btn" hidden></button>
+        <button id="event-close-btn" class="secondary-btn"></button>
+      </div>
       <div class="event-board-grid"><section><h3 id="event-high-score-title"></h3><ol id="event-high-score-list"></ol></section><section><h3 id="event-aggregate-title"></h3><ol id="event-aggregate-list"></ol></section></div>
     </div>`;
   document.body.appendChild(overlay);
@@ -39,6 +47,7 @@ function applyTranslations(el) {
   el.querySelector("#event-signup-btn").textContent = t("event.createNickname");
   el.querySelector("#event-consent-label").textContent = t("event.consent");
   el.querySelector("#event-login-btn").textContent = t("event.googleLogin");
+  el.querySelector("#event-logout-btn").textContent = t("event.googleLogout");
   el.querySelector("#event-play-btn").textContent = t("event.enter");
   el.querySelector("#event-close-btn").textContent = t("common.close");
   el.querySelector("#event-high-score-title").textContent = t("event.highestScore");
@@ -49,6 +58,7 @@ export async function showEventOverlay(scene) {
   const el = ensureOverlay();
   const statusText = el.querySelector("#event-status-text");
   const loginBtn = el.querySelector("#event-login-btn");
+  const logoutBtn = el.querySelector("#event-logout-btn");
   const playBtn = el.querySelector("#event-play-btn");
   const closeBtn = el.querySelector("#event-close-btn");
   const signupRow = el.querySelector("#event-signup-row");
@@ -58,12 +68,37 @@ export async function showEventOverlay(scene) {
   const consent = el.querySelector("#event-consent");
   let activeRunId = null;
   applyTranslations(el);
-  const close = () => { el.classList.remove("visible"); el.setAttribute("aria-hidden", "true"); scene?.enableMenuButtons?.(); };
+  const session = scene.menuSession;
+  const close = () => {
+    el.classList.remove("visible");
+    el.setAttribute("aria-hidden", "true");
+    el.inert = true;
+    session.closeEvent();
+    scene.enableMenuButtons();
+  };
   el.querySelector(".guide-overlay-backdrop").onclick = close;
   closeBtn.onclick = close;
-  loginBtn.onclick = () => googleEventLogin();
+  loginBtn.onclick = async () => {
+    loginBtn.disabled = true;
+    try {
+      await googleEventLogin();
+    } catch {
+      statusText.textContent = t("event.requestFailed");
+    } finally {
+      loginBtn.disabled = false;
+    }
+  };
+  logoutBtn.onclick = async () => {
+    logoutBtn.disabled = true;
+    try {
+      await googleEventLogout();
+    } catch {
+      logoutBtn.disabled = false;
+      statusText.textContent = t("event.requestFailed");
+    }
+  };
   signupBtn.onclick = async () => {
-    try { await completeEventSignup(signupInput.value.trim()); window.location.assign("/"); } catch (error) { statusText.textContent = t("event.requestFailed"); }
+    try { await completeEventSignup(signupInput.value.trim()); window.location.assign(eventReturnPath()); } catch (error) { statusText.textContent = t("event.requestFailed"); }
   };
   playBtn.onclick = async () => {
     try {
@@ -77,21 +112,31 @@ export async function showEventOverlay(scene) {
       const entry = await createEventEntry();
       close();
       scene?.startEventGame?.(entry);
-    } catch (error) { statusText.textContent = t("event.requestFailed"); }
+    } catch (error) {
+      if (error.status === 401 || error.status === 403) session.refresh();
+      statusText.textContent = t("event.requestFailed");
+    }
   };
   scene?.disableMenuButtons?.();
   el.classList.add("visible");
+  el.inert = false;
   el.setAttribute("aria-hidden", "false");
-  try {
-    const [status, leaderboard] = await Promise.all([getEventStatus(), getEventLeaderboard()]);
+  session.openEvent(el.querySelector("#event-title"), (status) => {
+    if (!status) {
+      activeRunId = null;
+      signupRow.hidden = consentRow.hidden = loginBtn.hidden = logoutBtn.hidden = playBtn.hidden = true;
+      statusText.textContent = status === null ? t("event.requestFailed") : "";
+      return;
+    }
     activeRunId = status.active_run_id;
     const entryClosed = status.status === "open" && Date.now() > Date.parse(status.entry_closes_at);
     const canEnter = status.status === "open" && !entryClosed;
-    rows(el.querySelector("#event-high-score-list"), leaderboard.high_score);
-    rows(el.querySelector("#event-aggregate-list"), leaderboard.aggregate);
     signupRow.hidden = !status.signup_required;
+    if (signupRow.hidden) signupInput.value = "";
     consentRow.hidden = !status.authenticated || status.signup_required || !canEnter || Boolean(activeRunId) || !status.authoritative_ready;
+    if (consentRow.hidden) consent.checked = false;
     loginBtn.hidden = status.authenticated || status.signup_required;
+    logoutBtn.hidden = !localGoogleLogin || !(status.authenticated || status.signup_required);
     playBtn.hidden = !status.authenticated || status.signup_required || (!canEnter && !activeRunId) || !status.authoritative_ready;
     playBtn.textContent = t(activeRunId ? "event.resume" : "event.enter");
     if (status.status === "maintenance") statusText.textContent = t("event.maintenance");
@@ -103,9 +148,19 @@ export async function showEventOverlay(scene) {
       const endsAt = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(new Date(status.ends_at));
       statusText.textContent = t("event.endsAt", { endsAt });
     }
-  } catch (error) {
-    statusText.textContent = t("event.requestFailed");
-    loginBtn.hidden = true;
-    playBtn.hidden = true;
+  });
+
+  // A leaderboard failure must not suppress a verified sign-in or signup form.
+  const high = el.querySelector("#event-high-score-list");
+  const aggregate = el.querySelector("#event-aggregate-list");
+  high.replaceChildren();
+  aggregate.replaceChildren();
+  try {
+    const leaderboard = await getEventLeaderboard();
+    if (closeBtn.onclick !== close) return;
+    rows(high, leaderboard.high_score);
+    rows(aggregate, leaderboard.aggregate);
+  } catch {
+    if (closeBtn.onclick === close) high.textContent = aggregate.textContent = t("event.requestFailed");
   }
 }

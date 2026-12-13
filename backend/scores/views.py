@@ -12,10 +12,10 @@ from players.views import PlayerAPIView
 
 from .models import Score, ScoreAttempt, ScoreRun
 from .services import MAX_SUBMISSION_BYTES, InvalidSubmission, parse_submission, submit_score_run
+from .validation import RUN_LIFETIME
 
 
 PERIOD_DAYS = {"7d": 7, "30d": 30, "1y": 365}
-RUN_LIFETIME = timedelta(hours=6)
 
 
 def _generate_auto_player_nickname():
@@ -196,9 +196,9 @@ class ScoreRunSubmitView(ScoreRunAPIView):
             if request.content_type.split(";", 1)[0].strip().lower() != "application/json":
                 raise InvalidSubmission()
             submission = parse_submission(request.read(MAX_SUBMISSION_BYTES + 1), run_id)
+            result = submit_score_run(run_id, request.user, submission)
         except InvalidSubmission:
             return Response({"code": "invalid_body"}, status=status.HTTP_400_BAD_REQUEST)
 
-        result = submit_score_run(run_id, request.user, submission)
         self.refresh_credential_on_success = not result.replayed
         return Response(result.body, status=result.status)

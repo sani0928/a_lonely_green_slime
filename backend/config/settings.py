@@ -148,6 +148,8 @@ SECURE_SSL_REDIRECT = os.environ.get("DJANGO_SECURE_SSL_REDIRECT", "0") == "1"
 GOOGLE_OAUTH_CLIENT_ID = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "")
 GOOGLE_OAUTH_CLIENT_SECRET = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "")
 GOOGLE_OAUTH_REDIRECT_URI = os.environ.get("GOOGLE_OAUTH_REDIRECT_URI", "")
+RAILWAY_ENVIRONMENT_NAME = os.environ.get("RAILWAY_ENVIRONMENT_NAME", "")
+GOOGLE_OAUTH_LOCAL_ENABLED = os.environ.get("GOOGLE_OAUTH_LOCAL_ENABLED", "0") == "1"
 EVENT_INTERNAL_SECRET = os.environ.get("EVENT_INTERNAL_SECRET", "")
 EVENT_REDIS_URL = os.environ.get("EVENT_REDIS_URL", os.environ.get("REDIS_URL", ""))
 EVENT_GAME_WS_URL = os.environ.get("EVENT_GAME_WS_URL", "")
@@ -158,6 +160,10 @@ SCORES_NEW_PATH_ENABLED = os.environ.get("SCORES_NEW_PATH_ENABLED", "0").lower()
 SCORES_WRITES_PAUSED = os.environ.get("SCORES_WRITES_PAUSED", "0").lower() in {"1", "on"}
 SCORES_LEADERBOARD_BY_PLAYER = os.environ.get("SCORES_LEADERBOARD_BY_PLAYER", "0").lower() in {"1", "on"}
 SCORES_MIN_CLIENT_VERSION = os.environ.get("SCORES_MIN_CLIENT_VERSION", "0.0.0")
+SCORE_CLEAR_TIME_SEC = int(os.environ.get("SCORE_CLEAR_TIME_SEC", "900"))
+SCORE_CLOCK_TOLERANCE_SEC = int(os.environ.get("SCORE_CLOCK_TOLERANCE_SEC", "5"))
+SCORE_BASE_ALLOWANCE = int(os.environ.get("SCORE_BASE_ALLOWANCE", "10000"))
+SCORE_MAX_PER_SECOND = int(os.environ.get("SCORE_MAX_PER_SECOND", "4000"))
 
 CACHES = {
     "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"},
