@@ -1,16 +1,23 @@
-const API_BASE_URL = import.meta.env.VITE_GAME_API_BASE_URL || window.GAME_API_BASE_URL || "http://localhost:8000";
+import { API_BASE_URL } from "./baseUrl.js";
 
-function csrfToken() {
-  const item = document.cookie.split(";").map((part) => part.trim()).find((part) => part.startsWith("csrftoken="));
-  return item ? decodeURIComponent(item.slice("csrftoken=".length)) : "";
+// On the public site the API's host-only cookie is invisible to the game page.
+async function csrfToken(signal) {
+  const response = await fetch(`${API_BASE_URL}/api/players/csrf/`, {
+    credentials: "include", cache: "no-store", signal,
+  });
+  if (!response.ok) throw Object.assign(new Error("CSRF request failed."), { status: response.status });
+  const { csrf_token } = await response.json();
+  if (!csrf_token) throw new Error("Missing CSRF token.");
+  return csrf_token;
 }
 
 async function request(path, options = {}) {
-  const response = await fetch(`${API_BASE_URL}${path}`, {
-    credentials: "include",
-    headers: { "Content-Type": "application/json", "X-CSRFToken": csrfToken(), ...(options.headers || {}) },
-    ...options,
-  });
+  const headers = new Headers(options.headers);
+  if (options.method === "POST") {
+    headers.set("Content-Type", "application/json");
+    headers.set("X-CSRFToken", await csrfToken(options.signal));
+  }
+  const response = await fetch(`${API_BASE_URL}${path}`, { ...options, credentials: "include", headers });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw Object.assign(new Error(data.detail || "Event request failed."), { status: response.status });
   return data;

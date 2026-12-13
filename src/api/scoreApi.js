@@ -1,6 +1,5 @@
 ﻿/** Score/leaderboard API helpers */
-const API_BASE_URL =
-  import.meta.env.VITE_GAME_API_BASE_URL || window.GAME_API_BASE_URL || "http://localhost:8000";
+import { API_BASE_URL } from "./baseUrl.js";
 
 const ANONYMOUS_ID_KEY = "als_anonymous_id";
 const LEGACY_ANONYMOUS_SEQ_KEY = "als_anonymous_seq";
