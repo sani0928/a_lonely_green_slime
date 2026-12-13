@@ -18,6 +18,35 @@ Configure `EVENT_GAME_WS_URL` on Django with this service's `wss://` URL, and co
 
 ## Checkpoint rollout and rollback
 
+### S4a spawn and movement
+
+S4a reads v1, v2 and v3. The new rules require v3 to persist the shooter schedule.
+The following settings apply to new runs and to recovered v1/v2 checkpoints.
+
+| `EVENT_CHECKPOINT_WRITE_V2` | `EVENT_CHECKPOINT_WRITE_V3` | Rules and write format |
+| --- | --- | --- |
+| `0` | Any | S3, v1 (explicit pin wins) |
+| `1` or unset | `0` or unset | S3, v2 (read-first release) |
+| `1` or unset | `1` | S4a, v3 (separately approved write release) |
+
+Do not deploy the S4a reader before S3b v2 writes are rolled out and verified.
+Keep v3 writes off during the reader rollout. Before enabling them, review
+[D4](../docs/design/common_engine.md#d4-규칙-변경-배포-절차) and approve the forward
+compatibility entries or stop admission and drain. With forward migration, old
+runs resume on the integer clock. Existing enemy speeds are scaled once at
+resume and rounded. The first eligible spawn starts the shooter timer.
+Incomplete migrations follow the same archive path as S3b.
+
+**After the first v3 write, the rollback floor is S4a read-first.** An existing
+v3 run always keeps S4a rules and v3 writes until it ends, even after disabling
+the flag. S3b would archive it. The v1 removal conditions below still apply.
+
+For a 600-enemy tick comparison run `node scripts/bench-s4a.mjs` from the repo
+root. Pass the path of an extracted S3a tree as the first argument to measure
+the original release instead of the retained S3 rules.
+
+### S3b
+
 S3b reads v1 and v2. With `EVENT_CHECKPOINT_WRITE_V2` unset or set to `1`, it writes v2.
 Keep **`EVENT_CHECKPOINT_WRITE_V2=0`** in each environment awaiting rollout approval.
 Verify this pin before deploying S3b there. The example file alone does not configure Railway.
@@ -44,7 +73,7 @@ and keys that disappeared between SCAN and GET from compressed checkpoints.
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | No v1 found and all remaining keys classified |
+| 0 | No v1 found and all remaining keys classified (including v2 and v3) |
 | 2 | v1 checkpoints remain |
 | 1 | Unknown version, invalid data, configuration error or incomplete scan. Investigate and repeat |
 

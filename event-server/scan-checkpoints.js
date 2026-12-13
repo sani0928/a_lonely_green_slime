@@ -16,16 +16,16 @@ async function classify(raw) {
         && Object.keys(restored).length === 2 ? "reservations" : "invalid";
     }
     if (state.version === 1) return "v1";
-    if (state.version !== 2) return Number.isInteger(state.version) ? "unknown" : "invalid";
+    if (![2, 3].includes(state.version)) return Number.isInteger(state.version) ? "unknown" : "invalid";
     readCheckpoint(state, currentHash);
-    return "v2";
+    return state.version === 3 ? "v3" : "v2";
   } catch {
     return "invalid";
   }
 }
 
 async function scan(redis) {
-  const counts = { v1: 0, v2: 0, reservations: 0, legacy: 0, disappeared: 0, unknown: 0, invalid: 0 };
+  const counts = { v1: 0, v2: 0, v3: 0, reservations: 0, legacy: 0, disappeared: 0, unknown: 0, invalid: 0 };
   const seen = new Set();
   for await (const keys of redis.scanIterator({ MATCH: "event:run:*", COUNT: 100 })) {
     for (const key of keys) {

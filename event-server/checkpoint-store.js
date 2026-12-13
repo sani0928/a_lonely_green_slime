@@ -8,6 +8,7 @@ const compress = promisify(gzip);
 const decompress = promisify(gunzip);
 
 export async function persistGame(redis, game, version = 2) {
+  if (game.core.engineVersion === 2) version = 3;
   const revision = ++game.checkpointRevision;
   const checkpoint = {
     seed: game.core.seed,
@@ -53,12 +54,12 @@ export async function restoreCheckpoint(redis, results, ticket, recovering, { Re
       ? { restored: null, state: null } : await decodeCheckpoint(saved);
     if (legacy) return { restored, legacy };
     if (recovering && !state) return null;
-    const core = new Reader(restored?.seed || ticket.seed, state);
-    if (writeVersion === 2 && state?.version === 1) {
+    const core = new Reader(restored?.seed || ticket.seed, state, writeVersion);
+    if (state && state.version < writeVersion) {
       // v1 fills some missing fields, but cannot reconstruct e.g. an enemy's
       // AI timers. Check the resulting wire state before recovery can replace
-      // the only copy of the v1 envelope or start ticking the run.
-      readCheckpoint(JSON.parse(core.serializeCheckpoint(2)), core.balanceHash);
+      // the only copy of the original envelope or start ticking the run.
+      readCheckpoint(JSON.parse(core.serializeCheckpoint(writeVersion)), core.balanceHash, core.engineVersion);
     }
     if (core.compatibilityTransition) console.info(`Restored event run ${runId}: ${core.compatibilityTransition}`);
     return { restored, core };

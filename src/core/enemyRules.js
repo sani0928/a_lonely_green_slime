@@ -1,6 +1,8 @@
 import { BALANCE } from "./balance.js";
 import { createEntity } from "./combatState.js";
 import { pickTier } from "./difficulty.js";
+import { separationSums } from "./sim/separation.js";
+import { shooterDue, spawnSpeed } from "./sim/spawn.js";
 
 function elapsedOf(state) {
   return Number(state?.elapsed ?? state?.elapsedTime ?? 0);
@@ -10,10 +12,16 @@ export function createEnemy(state, random, position, difficultyFactor, balance =
   const { enemies: tuning, shooter } = balance;
   const tier = pickTier(random, state.killCount, balance);
   const names = tuning.typesByTier[tier];
-  const type = names[Math.floor(random() * names.length)];
+  const picked = names[Math.floor(random() * names.length)];
+  const modern = state.engineVersion === 2;
+  const type = modern && shooterDue(state, balance) ? "shooter" : picked;
   const config = balance.ENEMY_TYPES[type] || {};
   const progress = Math.min(1, elapsedOf(state) / balance.CLEAR_TIME_SEC);
-  const hp = Math.max(tuning.minHp, Math.round((config.baseHp ?? balance.ENEMY_BASE_HP) + balance.ENEMY_HP_PER_DIFFICULTY * (tuning.hpScaleStart + progress * tuning.hpScaleIncrease) * (difficultyFactor - 1)));
+  const regular = balance.modes.regular;
+  const endless = Math.max(0, elapsedOf(state) - balance.ENDLESS_START_SEC);
+  const bonus = modern ? Math.floor(endless / (60 * regular.enemyHpBonusMinutes)) * regular.enemyHpBonus : 0;
+  const hp = Math.max(tuning.minHp, Math.round((config.baseHp ?? balance.ENEMY_BASE_HP)
+    + balance.ENEMY_HP_PER_DIFFICULTY * (tuning.hpScaleStart + progress * tuning.hpScaleIncrease) * (difficultyFactor - 1) + bonus));
   const speedMultiplier = config.speedMultiplier ?? 1;
   const isShooter = type === "shooter";
   return createEntity(state, "enemy", {
@@ -23,7 +31,8 @@ export function createEnemy(state, random, position, difficultyFactor, balance =
     hp,
     maxHp: hp,
     scoreValue: config.score ?? tuning.fallbackScore,
-    speed: (balance.ENEMY_BASE_SPEED_MIN + random() * (balance.ENEMY_BASE_SPEED_MAX - balance.ENEMY_BASE_SPEED_MIN)) * speedMultiplier,
+    speed: modern ? spawnSpeed(random, balance, speedMultiplier, enemySpeedFactorAt(state.elapsed, balance))
+      : (balance.ENEMY_BASE_SPEED_MIN + random() * (balance.ENEMY_BASE_SPEED_MAX - balance.ENEMY_BASE_SPEED_MIN)) * speedMultiplier,
     behavior: isShooter ? "shooter_behavior" : "monsters_behavior",
     nextShotAt: isShooter ? elapsedOf(state) + shooter.initialShotDelay : null,
     preferredAngle: isShooter ? random() * Math.PI * 2 : null,
@@ -66,19 +75,45 @@ function normalized(x, y) {
   return { x: x / length, y: y / length };
 }
 
+function sequentialSeparation(enemy, enemies, radius) {
+  let x = 0;
+  let y = 0;
+  for (const other of enemies) {
+    if (other === enemy) continue;
+    const dx = enemy.x - other.x;
+    const dy = enemy.y - other.y;
+    const d2 = dx * dx + dy * dy;
+    if (d2 > 0 && d2 < radius * radius) {
+      const separation = normalized(dx, dy);
+      x += separation.x;
+      y += separation.y;
+    }
+  }
+  return { x, y };
+}
+
 /** Framework-free counterpart of the regular enemy steering implementation. */
 export function moveEnemies(state, dt, phase, random, balance = BALANCE) {
   const { enemies: tuning, shooter, modes: { event } } = balance;
   const enemies = state.enemies;
-  const speedFactor = enemySpeedFactorAt(state.elapsed, balance);
+  const modern = state.engineVersion === 2;
+  const sums = modern ? separationSums(enemies, balance) : null;
+  const moves = modern ? [] : null;
+  const speedFactor = modern ? 1 : enemySpeedFactorAt(state.elapsed, balance);
   const chaseFactor = enemyChaseFactorAt(state.elapsed, phase, balance);
   const elapsed = elapsedOf(state);
   const nextProjectiles = [];
 
-  for (const enemy of enemies) {
+  for (let index = 0; index < enemies.length; index++) {
+    const enemy = enemies[index];
     if (elapsed < (enemy.knockbackUntil || 0)) {
-      enemy.x += (enemy.knockbackX || 0) * tuning.knockbackSpeed * dt;
-      enemy.y += (enemy.knockbackY || 0) * tuning.knockbackSpeed * dt;
+      const dx = (enemy.knockbackX || 0) * tuning.knockbackSpeed * dt;
+      const dy = (enemy.knockbackY || 0) * tuning.knockbackSpeed * dt;
+      if (modern) moves.push({ dx, dy });
+      else {
+        enemy.x += dx;
+        enemy.y += dy;
+      }
       continue;
     }
 
@@ -116,25 +151,30 @@ export function moveEnemies(state, dt, phase, random, balance = BALANCE) {
       }
     }
 
-    let separationX = 0;
-    let separationY = 0;
-    for (const other of enemies) {
-      if (other === enemy) continue;
-      const dx = enemy.x - other.x;
-      const dy = enemy.y - other.y;
-      const distanceSquared = dx * dx + dy * dy;
-      if (distanceSquared > 0 && distanceSquared < tuning.separationRadius ** 2) {
-        const separation = normalized(dx, dy);
-        separationX += separation.x;
-        separationY += separation.y;
-      }
-    }
-    if (separationX || separationY) {
-      const separation = normalized(separationX, separationY);
+    const regular = balance.modes.regular;
+    const sum = sums ? sums[index] : sequentialSeparation(enemy, enemies, tuning.separationRadius);
+    if (sum.x || sum.y) {
+      const separation = normalized(sum.x, sum.y);
       direction = normalized(direction.x + separation.x * tuning.separationWeight, direction.y + separation.y * tuning.separationWeight);
     }
-    enemy.x += direction.x * enemy.speed * speedFactor * speedScale * dt;
-    enemy.y += direction.y * enemy.speed * speedFactor * speedScale * dt;
+    if (sum.shooterX || sum.shooterY) {
+      const separation = normalized(sum.shooterX, sum.shooterY);
+      direction = normalized(direction.x + separation.x * regular.shooterSeparationWeight,
+        direction.y + separation.y * regular.shooterSeparationWeight);
+    }
+    const dx = direction.x * enemy.speed * speedFactor * speedScale * dt;
+    const dy = direction.y * enemy.speed * speedFactor * speedScale * dt;
+    if (modern) moves.push({ dx, dy });
+    else {
+      enemy.x += dx;
+      enemy.y += dy;
+    }
+  }
+  if (modern) {
+    for (let i = 0; i < enemies.length; i++) {
+      enemies[i].x += moves[i].dx;
+      enemies[i].y += moves[i].dy;
+    }
   }
   state.enemyProjectiles.push(...nextProjectiles);
 }

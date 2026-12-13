@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { EventGameCore } from "../../event-server/game-core.js";
-import { BALANCE, balanceHash } from "../../src/core/balance.js";
+import { BALANCE, S3_BALANCE, balanceHash } from "../../src/core/balance.js";
 import { createSim, ENGINE_VERSION } from "../../src/core/sim/index.js";
 import { readCheckpoint } from "../../src/core/sim/checkpoint.js";
 import { replayEvent } from "./replayHarness.js";
@@ -17,7 +17,7 @@ test("custom balance drives initialization, movement, spawning, damage, upgrades
   custom.PHASE_ENEMY_CAP_P1 = 1;
   custom.enemies.typesByTier.weak = ["runner"];
   custom.ENEMY_TYPES.runner.baseHp = 900;
-  custom.modes.event.spawnDistance = custom.modes.event.spawnDistanceRange = 0;
+  custom.view.width = custom.view.height = custom.ENEMY_SPAWN_MARGIN = 0;
   custom.damage.contact = 3;
   custom.DAMAGE_INVINCIBLE_DURATION_MS = 7500;
   custom.ATTACK_UPGRADE_AMOUNTS[0] = 101;
@@ -50,12 +50,13 @@ test("custom balance drives initialization, movement, spawning, damage, upgrades
 });
 
 test("v1 migration preserves float drift and int32 state, v2 restores only compatible metadata", () => {
+  const options = { seed: "s3a", mode: "event", engineVersion: 1 };
   const core = new EventGameCore(options.seed);
   const v1 = JSON.parse(core.serializeCheckpoint());
   v1.elapsed = 899.9999999997292;
   v1.input = { up: true, right: true, left: 1 };
   v1.randomState = 2 ** 53 + 100;
-  const { state } = readCheckpoint(v1, balanceHash());
+  const { state } = readCheckpoint(v1, balanceHash(S3_BALANCE), 1);
   assert.equal(state.balanceHash, "legacy-v1");
   assert.equal(state.engineVersion, 1);
   assert.equal(state.inputMask, 9);
@@ -69,8 +70,8 @@ test("v1 migration preserves float drift and int32 state, v2 restores only compa
   assert.equal(v2.tick, 18000);
   assert.equal(v2.inputMask, 9);
   assert.equal(v2.randomState, v1.randomState | 0);
-  assert.equal(v2.balanceHash, balanceHash());
-  assert.equal(v2.engineVersion, ENGINE_VERSION);
+  assert.equal(v2.balanceHash, balanceHash(S3_BALANCE));
+  assert.equal(v2.engineVersion, 1);
   const restored = createSim({ ...options, restored: JSON.parse(JSON.stringify(v2)) });
   sim.step(9);
   restored.step(9);
@@ -88,6 +89,7 @@ test("v1 migration preserves float drift and int32 state, v2 restores only compa
 });
 
 test("v2 rejects incomplete state before legacy restore defaults can fill gaps", () => {
+  const options = { seed: "s3a", mode: "event", engineVersion: 1 };
   const core = new EventGameCore(options.seed);
   for (let i = 0; i < 50; i++) core.tick();
   core.spawnCoin(10, 10, 5);
@@ -126,6 +128,7 @@ test("v2 rejects incomplete state before legacy restore defaults can fill gaps",
 });
 
 test("v2 validates enemy AI by behavior and preserves the next movement and random draw", () => {
+  const options = { seed: "s3a", mode: "event", engineVersion: 1 };
   for (const [type, fields] of [
     ["runner", ["roamAngle", "baseAggroRadius"]],
     ["shooter", ["preferredAngle", "nextShotAt"]],
@@ -218,7 +221,7 @@ test("current replay metadata resumes at the saved tick, including commands at t
 
 test("internal endings record the cause and external endings preserve the legacy state flag", () => {
   for (const reason of ["wallclock", "abandoned", "second_disconnect", "reconnect_expired", "dead", "core_cap"]) {
-    const sim = createSim(options);
+    const sim = createSim({ ...options, engineVersion: 1 });
     if (reason === "dead") sim.player.hp = 0;
     if (reason === "core_cap") sim.elapsed = 3599.99;
     sim.step(0);

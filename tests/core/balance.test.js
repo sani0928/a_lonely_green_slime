@@ -3,7 +3,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
-import { BALANCE, balanceHash } from "../../src/core/balance.js";
+import { BALANCE, S3_BALANCE, balanceHash } from "../../src/core/balance.js";
 
 test("the balance, including arrays and mode overrides, is deeply frozen", () => {
   function assertFrozen(value, path) {
@@ -23,7 +23,8 @@ test("regular and event weak-tier curves share the same endpoint", () => {
 });
 
 test("balance hash is FNV-1a 64 over lexically sorted UTF-8 JSON", () => {
-  assert.equal(balanceHash(), "d744d975ef4c4895");
+  assert.equal(balanceHash(S3_BALANCE), "d744d975ef4c4895");
+  assert.equal(balanceHash(), "a2318cfa02611187");
   assert.equal(balanceHash({}), "08f44b07b5901a25");
   assert.equal(balanceHash({ 한글: 1 }), "18ad3797dc0247ba");
   assert.equal(balanceHash({ z: [3, { b: 2, a: [null, true, 0.125] }], a: false }), "8350e4911bbdd4f6");

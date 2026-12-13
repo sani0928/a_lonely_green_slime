@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 
 import { EventGameCore } from "../../event-server/game-core.js";
-import { balanceHash } from "../../src/core/balance.js";
-import { checkCompatibility } from "../../src/core/sim/compat.js";
+import { balanceHash, S3_BALANCE } from "../../src/core/balance.js";
+import { checkCompatibility, ENGINE_VERSION } from "../../src/core/sim/compat.js";
 import { decodeInput } from "../../src/core/sim/checkpoint.js";
-import { hashCanonicalV1 } from "./canonical.js";
+import { hashCanonicalV2 } from "./canonical.js";
 
 const INTERNAL_REASONS = ["dead", "core_cap"];
 const EXTERNAL_REASONS = ["wallclock", "reconnect_expired", "second_disconnect", "abandoned"];
@@ -21,10 +21,12 @@ export function replayEvent(record, { stopAt, checkpointAt, onStep } = {}) {
   const { start, seed, inputs, commands, endStepTick, endReason } = record;
   assert.equal(record.format, 1);
   assert.equal(record.mode, "event");
-  checkCompatibility(record, balanceHash());
+  const legacy = record.engineVersion === 1;
+  checkCompatibility(record, legacy ? balanceHash(S3_BALANCE) : balanceHash(), legacy ? 1 : ENGINE_VERSION);
   assert.ok(start.kind === "fresh" || (start.kind === "checkpoint" && start.checkpoint), "Invalid replay start");
 
-  let core = new EventGameCore(seed, start.kind === "checkpoint" ? start.checkpoint : null);
+  let core = new EventGameCore(seed, start.kind === "checkpoint" ? start.checkpoint : null, legacy ? 2 : 3);
+  assert.equal(core.engineVersion, record.engineVersion);
   // S1 fixtures count from zero even when a v1 checkpoint starts mid-game.
   const firstBoundary = record.balanceHash === "legacy-v1" ? 0 : core.stepTick;
   const finalStep = stopAt === undefined ? endStepTick : stopAt;
@@ -111,13 +113,14 @@ export function replayEvent(record, { stopAt, checkpointAt, onStep } = {}) {
 }
 
 export function replayGolden({ record, stopAt, checkpointAt, expect }) {
+  assert.equal(record.engineVersion, ENGINE_VERSION);
   function run(restoreAt) {
     const trace = createHash("sha256");
     const result = replayEvent(record, {
       stopAt,
       checkpointAt: restoreAt,
       onStep(core, step) {
-        if (step % TRACE_INTERVAL === 0) trace.update(hashCanonicalV1(core), "hex");
+        if (step % TRACE_INTERVAL === 0) trace.update(hashCanonicalV2(core), "hex");
       },
     });
     const { core, commandResults, initialRandomState } = result;
@@ -126,7 +129,7 @@ export function replayGolden({ record, stopAt, checkpointAt, expect }) {
     if (expect.initialRandomState !== undefined) {
       assert.equal(initialRandomState, expect.initialRandomState, "RNG state after v1 restore");
     }
-    const hash = hashCanonicalV1(core);
+    const hash = hashCanonicalV2(core);
     // Include the final boundary after applying any commands and end reason.
     return { ...result, hashes: { hash, traceHash: trace.update(hash, "hex").digest("hex") } };
   }

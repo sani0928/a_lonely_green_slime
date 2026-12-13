@@ -1,17 +1,23 @@
 import { difficultyProfileAt, equivalentAttackUpgrades, maxEquivalentAttackUpgrades, phaseAt } from "../difficulty.js";
 import { moveWithinBounds } from "../movement.js";
 import { applyEnemyDamage, createEnemy, moveEnemies } from "../enemyRules.js";
-import { damagePlayer, overlaps } from "../collisionRules.js";
+import { damagePlayer, distanceSquared, overlaps } from "../collisionRules.js";
+import { spawnPosition } from "./spawn.js";
 import { advanceCellAngle, cellPosition, nearestTarget } from "../cellRules.js";
 
-/** The S3 tick order and floating-point accumulation are part of canonicalV1. */
+/** S3 keeps floating-point accumulation until the S4a write switch. */
 export class SimulationRules {
   advance(dt) {
     const { modes: { event }, EXTRA_ENEMIES_CAP, PHASE_SPAWN_AMOUNT_BONUS } = this.balance;
     const previous = this.elapsed;
-    const step = Math.min(Math.max(0, Number(dt) || 0), event.maxTickSeconds);
-    this.elapsed += step;
+    const modern = this.engineVersion === 2;
+    const step = modern ? 1 / this.balance.TICK_HZ : Math.min(Math.max(0, Number(dt) || 0), event.maxTickSeconds);
+    this.elapsed = modern ? this.gameTick / this.balance.TICK_HZ : this.elapsed + step;
     this.movePlayer(step);
+    if (modern) {
+      const limit = this.balance.ENEMY_CULL_DISTANCE ** 2;
+      this.enemies = this.enemies.filter(enemy => distanceSquared(enemy, this.player) <= limit);
+    }
     advanceCellAngle(this.cells, step);
     this.spawnAccumulator += step;
     const profile = difficultyProfileAt(this.elapsed, this.playerStrength(), this.balance);
@@ -49,14 +55,19 @@ export class SimulationRules {
   }
 
   spawnEnemy() {
-    const { WORLD_WIDTH, WORLD_HEIGHT, ENEMY_DIFFICULTY_TIME_SCALE, modes: { event } } = this.balance;
+    const position = this.engineVersion === 2 ? spawnPosition(this) : this.legacySpawnPosition();
+    const enemy = createEnemy(this, this.random, position, 1 + this.elapsed / this.balance.ENEMY_DIFFICULTY_TIME_SCALE, this.balance);
+    enemy.id = this.nextEnemyId++;
+    this.enemies.push(enemy);
+  }
+
+  legacySpawnPosition() {
+    const { WORLD_WIDTH, WORLD_HEIGHT, modes: { event } } = this.balance;
     const angle = this.random() * Math.PI * 2;
     const distance = event.spawnDistance + this.random() * event.spawnDistanceRange;
     const x = Math.min(WORLD_WIDTH, Math.max(0, this.player.x + Math.cos(angle) * distance));
     const y = Math.min(WORLD_HEIGHT, Math.max(0, this.player.y + Math.sin(angle) * distance));
-    const enemy = createEnemy(this, this.random, { x, y }, 1 + this.elapsed / ENEMY_DIFFICULTY_TIME_SCALE, this.balance);
-    enemy.id = this.nextEnemyId++;
-    this.enemies.push(enemy);
+    return { x, y };
   }
 
   moveAndResolveEnemies(dt) {
@@ -72,6 +83,19 @@ export class SimulationRules {
           this.emit("playerHit", { source: "projectile", isShooter: true });
         }
         return false;
+      }
+      if (this.engineVersion === 2) {
+        const hit = this.enemies.find(enemy => enemy.id !== projectile.sourceEnemyId &&
+          overlaps(projectile, enemy, event.projectileHitRadius));
+        if (hit) {
+          if (this.elapsed >= hit.knockbackUntil) {
+            const speed = Math.hypot(projectile.vx, projectile.vy) || 1;
+            hit.knockbackX = projectile.vx / speed;
+            hit.knockbackY = projectile.vy / speed;
+            hit.knockbackUntil = this.elapsed + this.balance.enemies.knockbackSeconds;
+          }
+          return false;
+        }
       }
       return true;
     });

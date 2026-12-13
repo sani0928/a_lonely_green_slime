@@ -4,8 +4,10 @@ import { resultFromSnapshot } from "../src/core/sim/view.js";
 
 // Keep the existing server API and wire format while sharing the simulation.
 export class EventGameCore extends Simulation {
-  constructor(seed, restored = null) {
-    super({ seed, mode: "event", restored });
+  constructor(seed, restored = null, writeVersion = 2) {
+    // A resumed v3 run stays v3 even on a read-first rollback.
+    const engineVersion = restored?.version === 3 || writeVersion === 3 ? 2 : 1;
+    super({ seed, mode: "event", restored, engineVersion });
   }
 
   setInput(input) {
@@ -35,7 +37,7 @@ export class EventGameCore extends Simulation {
     return resultFromSnapshot(this.resultState(), this.elapsed);
   }
 
-  serializeCheckpoint(version = 1) {
+  serializeCheckpoint(version = this.engineVersion === 1 ? 1 : 3) {
     return JSON.stringify(checkpoint(this, version));
   }
 }
