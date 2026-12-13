@@ -60,6 +60,12 @@ test("startup saves abandoned runs and restores the input sequence for returning
   core.elapsed = 150;
   core.player.hp = 4;
   core.spawnEnemy();
+  Object.assign(core.enemies[0], { x: core.player.x + 500, y: core.player.y });
+  core.spawnEnemy();
+  Object.assign(core.enemies[1], {
+    enemyType: "shooter", behavior: "shooter_behavior", x: core.player.x - 500, y: core.player.y,
+    nextShotAt: core.elapsed + 0.05, preferredAngle: 0, roamAngle: null, baseAggroRadius: null,
+  });
   const checkpoint = {
     seed: core.seed, stateGzip: gzipSync(core.serializeCheckpoint()).toString("base64"),
     startedAt: now - 150_000, savedAt: now,
@@ -79,14 +85,33 @@ test("startup saves abandoned runs and restores the input sequence for returning
     "score", "kills", "player", "cells", "enemies", "enemyProjectiles", "cellProjectiles",
     "coins", "items", "nextItemKillThreshold", "finished", "pendingChoice", "attackUpgradeCount",
   ];
-  for (const missing of [...required.map(key => [key]), ["score", "player", "enemies"]]) {
+  async function saveIncomplete(partial, missing) {
     const id = randomUUID();
-    const partial = { ...validV2 };
-    for (const key of missing) delete partial[key];
     const stateGzip = gzipSync(JSON.stringify(partial)).toString("base64");
     const original = JSON.stringify({ ...checkpoint, stateGzip });
     incomplete.set(id, { missing, original });
     await redis.set(runKey(id), original, { EX: 3900 });
+  }
+  for (const missing of [...required.map(key => [key]), ["score", "player", "enemies"]]) {
+    const partial = { ...validV2 };
+    for (const key of missing) delete partial[key];
+    await saveIncomplete(partial, missing.join(", "));
+  }
+  for (const [index, fields] of [
+    [0, ["roamAngle", "baseAggroRadius", "aggro", "knockbackUntil"]],
+    [1, ["nextShotAt", "preferredAngle", "aggro", "knockbackUntil"]],
+  ]) {
+    for (const field of fields) {
+      const partial = structuredClone(validV2);
+      delete partial.enemies[index][field];
+      await saveIncomplete(partial, `enemies[${index}].${field}`);
+    }
+  }
+  for (const field of ["knockbackX", "knockbackY"]) {
+    const partial = structuredClone(validV2);
+    Object.assign(partial.enemies[0], { knockbackUntil: partial.elapsed + 0.1, knockbackX: 1, knockbackY: 0 });
+    delete partial.enemies[0][field];
+    await saveIncomplete(partial, `enemies[0].${field}`);
   }
   await redis.set("event:run:" + reservation, JSON.stringify({ seed: core.seed, startedAt: now }));
   await redis.set("event:run:" + legacy, JSON.stringify({
@@ -146,6 +171,12 @@ test("startup saves abandoned runs and restores the input sequence for returning
   const state = JSON.parse(gunzipSync(Buffer.from(recovered.stateGzip, "base64")));
   assert.deepEqual(state, JSON.parse(core.serializeCheckpoint()));
   assert.equal(new PreviousReader(recovered.seed, state).score, 720);
+  const resumed = new EventGameCore(recovered.seed, state);
+  resumed.tick();
+  returningCore.tick();
+  assert.equal(resumed.enemies[0].aggro, false);
+  assert.equal(resumed.enemyProjectiles.length, 1);
+  assert.deepEqual(resumed.canonical(), returningCore.canonical());
   assert.equal(recovered.pauseUsed, true);
   assert.ok(recovered.reconnectUntil > Date.now() + 20_000);
 
@@ -178,8 +209,9 @@ test("startup saves abandoned runs and restores the input sequence for returning
   assert.equal(finalized.get(legacy).score, 720);
   await waitFor(() => redis.get("event:finalize:saved:" + legacy));
   for (const [id, { missing, original }] of incomplete) {
-    const label = `v2 missing ${missing.join(", ")}`;
+    const label = `v2 missing ${missing}`;
     assert.equal(await redis.get(runKey(id)), null, label);
+    assert.equal(await redis.hExists("event:finalize:pending", id), 0, label);
     const archived = JSON.parse(await redis.hGet("event:finalize:failed", id));
     assert.equal(archived?.kind, "checkpoint", label);
     assert.equal(archived.checkpoint, original, label);

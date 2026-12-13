@@ -125,6 +125,48 @@ test("v2 rejects incomplete state before legacy restore defaults can fill gaps",
   assert.deepEqual(restored.enemies, []);
 });
 
+test("v2 validates enemy AI by behavior and preserves the next movement and random draw", () => {
+  for (const [type, fields] of [
+    ["runner", ["roamAngle", "baseAggroRadius"]],
+    ["shooter", ["preferredAngle", "nextShotAt"]],
+  ]) {
+    const balance = structuredClone(BALANCE);
+    balance.enemies.typesByTier.weak = [type];
+    const sim = createSim({ ...options, balance });
+    sim.spawnEnemy();
+    const enemy = sim.enemies[0];
+    assert.equal(enemy.enemyType, type);
+    Object.assign(enemy, { x: sim.player.x + 500, y: sim.player.y });
+    if (type === "shooter") enemy.nextShotAt = 0;
+    const saved = sim.serialize();
+    const restore = state => createSim({ ...options, balance, restored: state });
+    const resumed = restore(saved);
+    resumed.step(0);
+    sim.step(0);
+    assert.deepEqual(resumed.canonical(), sim.canonical());
+    assert.equal(resumed.enemyProjectiles.length, type === "shooter" ? 1 : 0);
+
+    for (const key of [...fields, "aggro", "knockbackUntil"]) {
+      const partial = structuredClone(saved);
+      delete partial.enemies[0][key];
+      assert.throws(() => restore(partial), /Invalid event checkpoint enemies/, key);
+      for (const invalid of [null, "0", NaN]) {
+        partial.enemies[0][key] = invalid;
+        assert.throws(() => restore(partial), /Invalid event checkpoint enemies/, key);
+      }
+    }
+
+    const pushed = structuredClone(saved);
+    Object.assign(pushed.enemies[0], { knockbackUntil: saved.elapsed + 0.1, knockbackX: 1, knockbackY: 0 });
+    assert.deepEqual(restore(pushed).serialize(), pushed);
+    for (const key of ["knockbackX", "knockbackY"]) {
+      const partial = structuredClone(pushed);
+      delete partial.enemies[0][key];
+      assert.throws(() => restore(partial), /Invalid event checkpoint enemies/, key);
+    }
+  }
+});
+
 test("commands run at the completed step boundary, without a choice pause or an extra game tick", () => {
   const sim = createSim(options);
   sim.items.push({ id: 1, kind: "fragment", x: sim.player.x, y: sim.player.y });

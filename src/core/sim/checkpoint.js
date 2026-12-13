@@ -59,9 +59,20 @@ function hasNumbers(value, fields) {
     fields.every(field => Number.isFinite(value[field]));
 }
 
+function hasEnemyState(enemy, elapsed) {
+  if (typeof enemy.enemyType !== "string" || !enemy.enemyType || typeof enemy.aggro !== "boolean" ||
+      !hasNumbers(enemy, ["hp", "maxHp", "speed", "scoreValue", "knockbackUntil"])) return false;
+  if (enemy.knockbackUntil > elapsed && !hasNumbers(enemy, ["knockbackX", "knockbackY"])) return false;
+
+  // moveEnemies would otherwise draw a new roam angle or fire a shot early.
+  // The fields belonging to the other behavior are null on newly spawned enemies.
+  return enemy.enemyType === "shooter"
+    ? hasNumbers(enemy, ["nextShotAt", "preferredAngle"])
+    : hasNumbers(enemy, ["roamAngle", "baseAggroRadius"]);
+}
+
 const entityChecks = {
-  enemies: enemy => typeof enemy.enemyType === "string" &&
-    hasNumbers(enemy, ["hp", "maxHp", "speed", "scoreValue"]),
+  enemies: hasEnemyState,
   enemyProjectiles: shot => hasNumbers(shot, ["vx", "vy", "expiresAt", "sourceEnemyId"]),
   cellProjectiles: shot => typeof shot.homing === "boolean" && typeof shot.returning === "boolean" &&
     (shot.targetId === null || Number.isSafeInteger(shot.targetId)) && Number.isSafeInteger(shot.chainCount),
@@ -88,7 +99,7 @@ function validateV2State(state) {
   }
   for (const [key, check] of Object.entries(entityChecks)) {
     if (!Array.isArray(state[key]) || !state[key].every(entity =>
-      hasNumbers(entity, ["id", "x", "y"]) && check(entity))) {
+      hasNumbers(entity, ["id", "x", "y"]) && check(entity, state.elapsed))) {
       throw new Error(`Invalid event checkpoint ${key}`);
     }
   }
