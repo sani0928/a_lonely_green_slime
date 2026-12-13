@@ -269,6 +269,80 @@ test("startup saves abandoned runs and restores the input sequence for returning
   assert.deepEqual(JSON.parse(await redis.get("event:finalize:saved:" + replayed)), { score: 720 });
 });
 
+async function resumeSocket(t, core, writerVersion) {
+  const redis = createClient({ url: redisUrl });
+  await redis.connect();
+  const runId = randomUUID();
+  const ticket = randomUUID();
+  let server, socket;
+  t.after(async () => {
+    await server?.stop();
+    socket?.terminate();
+    await redis.del([runKey(runId), "event:ticket:" + ticket]);
+    await redis.hDel("event:finalize:failed", runId);
+    await redis.close();
+  });
+  await persistGame(redis, {
+    core, runId, lastInputSequence: 41, checkpointRevision: 0, startedAt: Date.now(),
+    pauseUsed: false, reconnectUntil: 0,
+  }, core.engineVersion + 1);
+  server = await startServer(t, {
+    ...process.env, PORT: "0", EVENT_REDIS_URL: redisUrl, EVENT_ALLOWED_ORIGIN: "",
+    EVENT_FINALIZE_URL: "http://127.0.0.1:1/", EVENT_INTERNAL_SECRET: "integration-key",
+    EVENT_CHECKPOINT_WRITE_V2: "1", EVENT_CHECKPOINT_WRITE_V3: writerVersion >= 3 ? "1" : "0",
+    EVENT_CHECKPOINT_WRITE_V4: writerVersion === 4 ? "1" : "0",
+  });
+  await redis.set("event:ticket:" + ticket, JSON.stringify({ run_id: runId, seed: core.seed, resume: true }), { EX: 60 });
+  socket = new WebSocket("ws://127.0.0.1:" + server.port);
+  const states = [];
+  socket.on("message", raw => {
+    const packet = JSON.parse(raw);
+    if (packet.type === "state") states.push(packet.state);
+  });
+  await once(socket, "open");
+  socket.send(JSON.stringify({ type: "auth", ticket }));
+  const [raw] = await once(socket, "message");
+  const ready = JSON.parse(raw);
+  assert.equal(ready.type, "ready");
+  assert.equal(ready.last_input_sequence, 41);
+  return { redis, runId, socket, ready, states };
+}
+
+test("a v4 returning cell resumes on a v3 writer and drops exactly one coin on the next tick", {
+  skip: redisUrl ? false : "Set EVENT_TEST_REDIS_URL to a test Redis database",
+  timeout: 20_000,
+}, async (t) => {
+  // The original S4b seed first diverges on the return leg of cell 2 at tick 75.
+  const core = new EventGameCore("s4b-basic-600-5", null, 4);
+  for (let i = 0; i < 74; i++) core.tick();
+  assert.equal(core.cellProjectiles[1].returning, true);
+  assert.equal(core.killCount, 0);
+  const { redis, runId, ready, states } = await resumeSocket(t, core, 3);
+  assert.deepEqual(ready.state, core.snapshot());
+
+  core.tick();
+  assert.equal(core.killCount, 1);
+  assert.equal(core.coins.length, 1);
+  assert.equal(core.coins[0].spawnTick, 75);
+  assert.equal(core.score, 0);
+  // The snapshot clock may already have advanced while recovery was paused.
+  await waitFor(() => states.length >= 2);
+  if (states[0].elapsed === 76 / 20) core.tick();
+  assert.deepEqual(states[0], core.snapshot());
+  core.tick();
+  core.tick();
+  assert.deepEqual(states[1], core.snapshot());
+
+  const state = await waitFor(async () => {
+    const saved = JSON.parse(await redis.get(runKey(runId)));
+    const checkpoint = JSON.parse(gunzipSync(Buffer.from(saved.stateGzip, "base64")));
+    return checkpoint.tick >= core.stepTick && checkpoint;
+  });
+  assert.equal(state.version, 4);
+  while (core.stepTick < state.tick && !core.finished) core.tick();
+  assert.deepEqual(state, core.serialize());
+});
+
 for (const [seedVersion, writerVersion, savedVersion] of [
   [2, 2, 2],
   [2, 3, 3],
@@ -282,44 +356,9 @@ for (const [seedVersion, writerVersion, savedVersion] of [
     skip: redisUrl ? false : "Set EVENT_TEST_REDIS_URL to a test Redis database",
     timeout: 20_000,
   }, async (t) => {
-    const redis = createClient({ url: redisUrl });
-    await redis.connect();
-    const runId = randomUUID();
-    const ticket = randomUUID();
-    let server, socket;
-    t.after(async () => {
-      await server?.stop();
-      socket?.terminate();
-      await redis.del([runKey(runId), "event:ticket:" + ticket]);
-      await redis.hDel("event:finalize:failed", runId);
-      await redis.close();
-    });
-
     const core = new EventGameCore("coin-input", null, seedVersion);
     for (const value of [10, 30, 50, 100]) core.spawnCoin(100 + value, 200, value);
-    await persistGame(redis, {
-      core, runId, lastInputSequence: 41, checkpointRevision: 0, startedAt: Date.now(),
-      pauseUsed: false, reconnectUntil: 0,
-    }, seedVersion);
-    server = await startServer(t, {
-      ...process.env, PORT: "0", EVENT_REDIS_URL: redisUrl, EVENT_ALLOWED_ORIGIN: "",
-      EVENT_FINALIZE_URL: "http://127.0.0.1:1/", EVENT_INTERNAL_SECRET: "integration-key",
-      EVENT_CHECKPOINT_WRITE_V2: "1", EVENT_CHECKPOINT_WRITE_V3: writerVersion >= 3 ? "1" : "0",
-      EVENT_CHECKPOINT_WRITE_V4: writerVersion === 4 ? "1" : "0",
-    });
-    await redis.set("event:ticket:" + ticket, JSON.stringify({ run_id: runId, seed: core.seed, resume: true }), { EX: 60 });
-    socket = new WebSocket("ws://127.0.0.1:" + server.port);
-    const states = [];
-    socket.on("message", raw => {
-      const packet = JSON.parse(raw);
-      if (packet.type === "state") states.push(packet.state);
-    });
-    await once(socket, "open");
-    socket.send(JSON.stringify({ type: "auth", ticket }));
-    const [raw] = await once(socket, "message");
-    const ready = JSON.parse(raw);
-    assert.equal(ready.type, "ready");
-    assert.equal(ready.last_input_sequence, 41);
+    const { redis, runId, socket, ready, states } = await resumeSocket(t, core, writerVersion);
     const visibleCoins = core.coins.map(({ id, x, y, value }) => ({ id, x, y, value }));
     assert.deepEqual(ready.state.coins, visibleCoins);
     for (const [sequence, right] of [[42, true], [43, false], [42, true]]) {

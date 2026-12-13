@@ -82,7 +82,7 @@ export class SimulationRules {
       projectile.x += projectile.vx * dt;
       projectile.y += projectile.vy * dt;
       if (this.elapsed >= projectile.expiresAt) return false;
-      const contact = frame && firstHit(this, frame, from, projectile);
+      const contact = frame && firstHit(this, frame, from, projectile, "enemy");
       if (frame ? contact === this.player : overlaps(projectile, this.player, event.projectileHitRadius)) {
         if (damagePlayer(this, damage.projectile, this.elapsed, this.balance)) {
           this.emit("playerHit", { source: "projectile", isShooter: true });
@@ -120,7 +120,6 @@ export class SimulationRules {
 
   updateCellProjectiles(dt, frame = this.engineVersion === 3 ? collisionFrame(this, this.player) : null) {
     const { cells, damage, modes: { event } } = this.balance;
-    const activeIds = new Set(this.enemies.map((enemy) => enemy.id));
     for (let index = 0; index < this.cells.activeCount; index += 1) {
       let projectile = this.cellProjectiles[index];
       const orbit = cellPosition(this.player, this.cells, index);
@@ -128,12 +127,14 @@ export class SimulationRules {
         projectile = { id: index + 1, x: orbit.x, y: orbit.y, homing: false, returning: false, targetId: null, chainCount: 0 };
         this.cellProjectiles[index] = projectile;
       }
-      const target = projectile.targetId ? this.enemies.find((enemy) => enemy.id === projectile.targetId) : null;
-      if (projectile.homing && (!target || !activeIds.has(projectile.targetId))) {
+      const target = projectile.homing ? this.enemies.find((enemy) => enemy.id === projectile.targetId) : null;
+      if (projectile.homing && !target) {
         projectile.homing = false;
         projectile.returning = true;
         projectile.targetId = null;
       }
+      const from = frame && { x: projectile.x, y: projectile.y };
+      let hit = null;
       if (projectile.returning) {
         const dx = orbit.x - projectile.x;
         const dy = orbit.y - projectile.y;
@@ -147,43 +148,39 @@ export class SimulationRules {
           projectile.x += (dx / distance) * speed * dt;
           projectile.y += (dy / distance) * speed * dt;
         }
-        continue;
-      }
-      if (projectile.homing && target) {
-        const from = frame && { x: projectile.x, y: projectile.y };
+        if (frame) hit = firstHit(this, frame, from, projectile, "cell");
+      } else if (target) {
         const aim = frame ? frame.centers.get(target) : target;
         const dx = aim.x - projectile.x;
         const dy = aim.y - projectile.y;
         const distance = Math.hypot(dx, dy) || 1;
         projectile.x += (dx / distance) * cells.homingSpeed * dt;
         projectile.y += (dy / distance) * cells.homingSpeed * dt;
-        const hit = frame ? firstHit(this, frame, from, projectile, target) : distance <= event.cellHitRadius && target;
+        hit = frame ? firstHit(this, frame, from, projectile, "cell", target) : distance <= event.cellHitRadius && target;
         if (hit) {
-          const hitDamage = Math.max(1, Math.round(this.player.attack * (damage.varianceStart + this.random() * damage.varianceRange)));
-          if (applyEnemyDamage(this, hit, hitDamage)) {
-            this.spawnCoin(hit.x, hit.y, hit.scoreValue);
-            this.emit("enemyKilled", { id: hit.id });
-            this.onEnemyKilled();
-            this.enemies = this.enemies.filter((enemy) => enemy !== hit);
-          } else if (frame) {
-            const center = frame.centers.get(hit);
-            pushEnemy(this, hit, center.x - frame.playerStart.x, center.y - frame.playerStart.y);
-          }
           projectile.homing = false;
           projectile.returning = true;
           projectile.targetId = null;
         }
-        continue;
-      }
-      const nextTarget = nearestTarget(orbit, this.enemies, cells.lockOnRadius);
-      if (nextTarget) {
-        projectile.x = orbit.x;
-        projectile.y = orbit.y;
-        projectile.homing = true;
-        projectile.targetId = nextTarget.id;
       } else {
         projectile.x = orbit.x;
         projectile.y = orbit.y;
+        const nextTarget = nearestTarget(orbit, this.enemies, cells.lockOnRadius);
+        if (nextTarget) {
+          projectile.homing = true;
+          projectile.targetId = nextTarget.id;
+        }
+      }
+      if (!hit) continue;
+      const hitDamage = Math.max(1, Math.round(this.player.attack * (damage.varianceStart + this.random() * damage.varianceRange)));
+      if (applyEnemyDamage(this, hit, hitDamage)) {
+        this.spawnCoin(hit.x, hit.y, hit.scoreValue);
+        this.emit("enemyKilled", { id: hit.id });
+        this.onEnemyKilled();
+        this.enemies = this.enemies.filter((enemy) => enemy !== hit);
+      } else if (frame) {
+        const center = frame.centers.get(hit);
+        pushEnemy(this, hit, center.x - frame.playerStart.x, center.y - frame.playerStart.y);
       }
     }
     this.cellProjectiles.length = this.cells.activeCount;

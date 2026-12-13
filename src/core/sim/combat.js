@@ -33,13 +33,15 @@ export function collisionFrame(sim, playerStart) {
 
 // Player first for enemy shots. For cells only an exact tie can promote the
 // intended target over an earlier entry. All other ties retain array order.
-export function firstHit(sim, frame, from, to, target = null) {
+export function firstHit(sim, frame, from, to, kind, target = null) {
   const { regular } = sim.balance.modes;
-  const radius = target ? regular.cellHitRadius : sim.balance.shooter.projectileRadius;
-  let best = target ? Infinity : contactTime(from, to, frame.playerStart, radius + regular.playerHitRadius);
+  // Returning cells have no target but still collide only with enemies.
+  const cell = kind === "cell";
+  const radius = cell ? regular.cellHitRadius : sim.balance.shooter.projectileRadius;
+  let best = cell ? Infinity : contactTime(from, to, frame.playerStart, radius + regular.playerHitRadius);
   let hit = best < Infinity ? sim.player : null;
   for (const enemy of sim.enemies) {
-    if (enemy.hp <= 0 || (!target && enemy.id === to.sourceEnemyId)) continue;
+    if (enemy.hp <= 0 || (!cell && enemy.id === to.sourceEnemyId)) continue;
     const center = frame.centers.get(enemy);
     const t = contactTime(from, to, center, radius + center.radius);
     if (t < best || (t === best && t < Infinity && enemy === target)) {

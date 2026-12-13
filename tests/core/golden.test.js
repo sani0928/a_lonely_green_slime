@@ -25,10 +25,13 @@ for (const [name, fixture] of fixtures) {
   });
 }
 
-test("the original S4a basic seed dies at 511 under S4b", () => {
+test("the original basic seeds die before 600 with returning cell hits", () => {
   const { record } = fixtures.get("basic-600.json");
-  const { core } = replayEvent({ ...record, engineVersion: 3 }, { stopAt: 511 });
-  assert.equal(core.endReason, "dead");
+  for (const [seed, stopAt] of [[record.seed, 517], ["s4b-basic-600-5", 519]]) {
+    const { core } = replayEvent({ ...record, seed, engineVersion: 3 }, { stopAt });
+    assert.equal(core.stepTick, stopAt);
+    assert.equal(core.endReason, "dead");
+  }
 });
 
 test("original S3 seeds still reach 600 in S3 but die earlier under S4a", () => {

@@ -28,6 +28,13 @@ function aim(sim, target, x, y) {
   sim.cellProjectiles.push({ id: 1, x, y, homing: true, returning: false, targetId: target.id, chainCount: 0 });
 }
 
+function returningCell(sim, x) {
+  Object.assign(sim.cells, { activeCount: 1, angle: 0, rotationSpeed: 0 });
+  const cell = { id: 1, x, y: sim.player.y, homing: false, returning: true, targetId: null, chainCount: 0 };
+  sim.cellProjectiles.push(cell);
+  return cell;
+}
+
 test("segment contact includes tangents, stationary overlap and map-edge endpoints", () => {
   const edge = { x: 0, y: 0 };
   const t = (start, end, y) => contactTime({ x: start, y }, { x: end, y }, edge, 10);
@@ -116,6 +123,87 @@ test("cell shots hit the first crossed enemy even if it moves away, preferring t
     assert.equal(secondBlocker.hp, 100, "Array order breaks ties between non-targets");
     assert.equal(sim.cellProjectiles[0].returning, true);
   }
+});
+
+test("a returning cell hits the first enemy once and keeps returning, only under S4b", () => {
+  for (const version of [3, 4]) {
+    const sim = new EventGameCore("return", null, version);
+    Object.assign(sim.player, { x: 400, y: 500, attack: 10 });
+    const farther = enemy(sim, 490, 500);
+    const first = enemy(sim, 495, 500);
+    const tied = enemy(sim, 495, 500);
+    first.hp = 23;
+    const cell = returningCell(sim, 515);
+    let draws = 0;
+    sim.random = () => { draws++; return 0.5; };
+    sim.tick();
+    assert.equal(cell.x, 493);
+    assert.equal(cell.returning, true);
+    assert.equal(cell.homing, false);
+    assert.equal(cell.targetId, null);
+    assert.equal(first.hp, version === 4 ? 13 : 23);
+    assert.equal(draws, version === 4 ? 1 : 0);
+    assert.equal(farther.hp, 100);
+    assert.equal(tied.hp, 100);
+    if (version === 4) assert.equal(first.knockbackUntilTick, 4);
+  }
+});
+
+test("a hit starts the return on the next tick, never a second hit on the outbound tick", () => {
+  const sim = arena();
+  const body = enemy(sim, 400, 300);
+  aim(sim, body, 370, 300);
+  sim.player.attack = 10;
+  sim.random = () => 0.5;
+  sim.step(0);
+  assert.equal(body.hp, 90);
+  assert.equal(sim.cellProjectiles[0].x, 386);
+  assert.equal(sim.cellProjectiles[0].returning, true);
+});
+
+test("a lost target starts a return that ignores the player even at the segment start", () => {
+  const sim = arena();
+  aim(sim, { id: 999 }, 300, 300);
+  const body = enemy(sim, 335, 300);
+  sim.step(0);
+  assert.equal(sim.player.hp, 5);
+  assert.ok(body.hp < 100);
+  assert.equal(sim.cellProjectiles[0].targetId, null);
+  assert.equal(sim.cellProjectiles[0].returning, true);
+});
+
+test("a return snap checks the endpoint without starting another attack in that tick", () => {
+  const sim = arena();
+  const orbitX = sim.player.x + sim.cells.radius;
+  const cell = returningCell(sim, orbitX + 20);
+  const body = enemy(sim, orbitX - 15, sim.player.y);
+  sim.step(0);
+  assert.equal(cell.x, orbitX);
+  assert.equal(cell.returning, false);
+  assert.equal(cell.homing, false);
+  assert.ok(body.hp < 100);
+});
+
+test("two returning cells cannot kill the same enemy twice or duplicate rewards", () => {
+  const sim = arena();
+  const body = enemy(sim, 395, 300);
+  body.hp = 1;
+  sim.nextItemKillThreshold = 1;
+  const cell = returningCell(sim, 415);
+  sim.cells.activeCount = 2;
+  sim.cellProjectiles.push({ ...cell, id: 2 });
+  sim.step(0);
+  assert.equal(sim.killCount, 1);
+  assert.equal(sim.enemies.length, 0);
+  assert.equal(sim.coins.length, 1);
+  assert.equal(sim.items.length, 1);
+  assert.equal(sim.score, 0);
+  assert.equal(sim.drainEvents().filter(e => e.type === "enemyKilled").length, 1);
+  Object.assign(sim.player, { x: sim.coins[0].x, y: sim.coins[0].y });
+  sim.step(0);
+  sim.step(0);
+  assert.equal(sim.score, body.scoreValue);
+  assert.equal(sim.drainEvents().filter(e => e.type === "coinPicked").length, 1);
 });
 
 test("a cell hit pushes away from the player on exactly the next three moves across a restore", () => {
