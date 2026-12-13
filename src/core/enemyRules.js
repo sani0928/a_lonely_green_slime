@@ -1,34 +1,19 @@
-import {
-  BALANCE,
-  CLEAR_TIME_SEC,
-  ENDLESS_CHASE_SPEED_MAX,
-  ENDLESS_START_SEC,
-  ENEMY_SPEED_FACTOR_MAX,
-  ENEMY_SPEED_RAMP_SEC,
-  PHASE_AGGRO_CHASE_SPEED_MULTIPLIER,
-  PHASE_AGGRO_RADIUS_MULTIPLIER,
-  ENEMY_BASE_HP,
-  ENEMY_BASE_SPEED_MAX,
-  ENEMY_BASE_SPEED_MIN,
-  ENEMY_HP_PER_DIFFICULTY,
-  ENEMY_TYPES,
-} from "./balance.js";
+import { BALANCE } from "./balance.js";
 import { createEntity } from "./combatState.js";
 import { pickTier } from "./difficulty.js";
-
-const { enemies: tuning, shooter, modes: { event } } = BALANCE;
 
 function elapsedOf(state) {
   return Number(state?.elapsed ?? state?.elapsedTime ?? 0);
 }
 
-export function createEnemy(state, random, position, difficultyFactor) {
-  const tier = pickTier(random, state.killCount);
+export function createEnemy(state, random, position, difficultyFactor, balance = BALANCE) {
+  const { enemies: tuning, shooter } = balance;
+  const tier = pickTier(random, state.killCount, balance);
   const names = tuning.typesByTier[tier];
   const type = names[Math.floor(random() * names.length)];
-  const config = ENEMY_TYPES[type] || {};
-  const progress = Math.min(1, elapsedOf(state) / CLEAR_TIME_SEC);
-  const hp = Math.max(tuning.minHp, Math.round((config.baseHp ?? ENEMY_BASE_HP) + ENEMY_HP_PER_DIFFICULTY * (tuning.hpScaleStart + progress * tuning.hpScaleIncrease) * (difficultyFactor - 1)));
+  const config = balance.ENEMY_TYPES[type] || {};
+  const progress = Math.min(1, elapsedOf(state) / balance.CLEAR_TIME_SEC);
+  const hp = Math.max(tuning.minHp, Math.round((config.baseHp ?? balance.ENEMY_BASE_HP) + balance.ENEMY_HP_PER_DIFFICULTY * (tuning.hpScaleStart + progress * tuning.hpScaleIncrease) * (difficultyFactor - 1)));
   const speedMultiplier = config.speedMultiplier ?? 1;
   const isShooter = type === "shooter";
   return createEntity(state, "enemy", {
@@ -38,7 +23,7 @@ export function createEnemy(state, random, position, difficultyFactor) {
     hp,
     maxHp: hp,
     scoreValue: config.score ?? tuning.fallbackScore,
-    speed: (ENEMY_BASE_SPEED_MIN + random() * (ENEMY_BASE_SPEED_MAX - ENEMY_BASE_SPEED_MIN)) * speedMultiplier,
+    speed: (balance.ENEMY_BASE_SPEED_MIN + random() * (balance.ENEMY_BASE_SPEED_MAX - balance.ENEMY_BASE_SPEED_MIN)) * speedMultiplier,
     behavior: isShooter ? "shooter_behavior" : "monsters_behavior",
     nextShotAt: isShooter ? elapsedOf(state) + shooter.initialShotDelay : null,
     preferredAngle: isShooter ? random() * Math.PI * 2 : null,
@@ -66,14 +51,14 @@ export function applyEnemyDamage(state, enemy, damage) {
   return true;
 }
 
-export function enemySpeedFactorAt(elapsedSeconds) {
-  return 1 + (ENEMY_SPEED_FACTOR_MAX - 1) * (1 - Math.exp(-Math.max(0, elapsedSeconds) / ENEMY_SPEED_RAMP_SEC));
+export function enemySpeedFactorAt(elapsedSeconds, balance = BALANCE) {
+  return 1 + (balance.ENEMY_SPEED_FACTOR_MAX - 1) * (1 - Math.exp(-Math.max(0, elapsedSeconds) / balance.ENEMY_SPEED_RAMP_SEC));
 }
 
-export function enemyChaseFactorAt(elapsedSeconds, phase) {
-  const phaseFactor = PHASE_AGGRO_CHASE_SPEED_MULTIPLIER[phase] ?? 1;
-  const endlessMinutes = Math.max(0, elapsedSeconds - ENDLESS_START_SEC) / 60;
-  return phaseFactor + (ENDLESS_CHASE_SPEED_MAX - phaseFactor) * Math.min(1, endlessMinutes / tuning.endlessChaseRampMinutes);
+export function enemyChaseFactorAt(elapsedSeconds, phase, balance = BALANCE) {
+  const phaseFactor = balance.PHASE_AGGRO_CHASE_SPEED_MULTIPLIER[phase] ?? 1;
+  const endlessMinutes = Math.max(0, elapsedSeconds - balance.ENDLESS_START_SEC) / 60;
+  return phaseFactor + (balance.ENDLESS_CHASE_SPEED_MAX - phaseFactor) * Math.min(1, endlessMinutes / balance.enemies.endlessChaseRampMinutes);
 }
 
 function normalized(x, y) {
@@ -82,10 +67,11 @@ function normalized(x, y) {
 }
 
 /** Framework-free counterpart of the regular enemy steering implementation. */
-export function moveEnemies(state, dt, phase, random) {
+export function moveEnemies(state, dt, phase, random, balance = BALANCE) {
+  const { enemies: tuning, shooter, modes: { event } } = balance;
   const enemies = state.enemies;
-  const speedFactor = enemySpeedFactorAt(state.elapsed);
-  const chaseFactor = enemyChaseFactorAt(state.elapsed, phase);
+  const speedFactor = enemySpeedFactorAt(state.elapsed, balance);
+  const chaseFactor = enemyChaseFactorAt(state.elapsed, phase, balance);
   const elapsed = elapsedOf(state);
   const nextProjectiles = [];
 
@@ -110,17 +96,17 @@ export function moveEnemies(state, dt, phase, random) {
         direction = normalized(-Math.sin(angle) * tangent * shooter.tangentWeight, Math.cos(angle) * tangent * shooter.tangentWeight);
       }
       if (elapsed >= (enemy.nextShotAt || 0)) {
-        const progress = Math.min(1, elapsed / CLEAR_TIME_SEC);
+        const progress = Math.min(1, elapsed / balance.CLEAR_TIME_SEC);
         const endlessBonus = Math.min(shooter.endlessProjectileBonusCap, Math.max(0, elapsed - event.shooterEndlessProjectileStart) / 60 * shooter.endlessProjectileBonusPerMinute);
         const projectileSpeed = shooter.projectileSpeedStart + (shooter.projectileSpeedEnd - shooter.projectileSpeedStart) * progress + endlessBonus;
         nextProjectiles.push(createEntity(state, "enemyProjectile", {
           x: enemy.x, y: enemy.y, vx: toPlayer.x * projectileSpeed, vy: toPlayer.y * projectileSpeed, radius: shooter.projectileRadius, sourceEnemyId: enemy.id, expiresAt: elapsed + shooter.projectileLifetime,
         }));
-        const cd = Math.max(shooter.minCooldown, shooter.cooldownStart - (shooter.cooldownStart - shooter.cooldownEnd) * progress - Math.min(shooter.endlessCooldownBonusCap, Math.max(0, elapsed - ENDLESS_START_SEC) / 60 * shooter.endlessCooldownBonusPerMinute));
+        const cd = Math.max(shooter.minCooldown, shooter.cooldownStart - (shooter.cooldownStart - shooter.cooldownEnd) * progress - Math.min(shooter.endlessCooldownBonusCap, Math.max(0, elapsed - balance.ENDLESS_START_SEC) / 60 * shooter.endlessCooldownBonusPerMinute));
         enemy.nextShotAt = elapsed + cd;
       }
     } else {
-      const aggroRadius = (enemy.baseAggroRadius || tuning.aggroRadius) * (PHASE_AGGRO_RADIUS_MULTIPLIER[phase] ?? 1);
+      const aggroRadius = (enemy.baseAggroRadius || tuning.aggroRadius) * (balance.PHASE_AGGRO_RADIUS_MULTIPLIER[phase] ?? 1);
       if (!enemy.aggro && distance <= aggroRadius) enemy.aggro = true;
       if (enemy.aggro) speedScale = chaseFactor;
       else {

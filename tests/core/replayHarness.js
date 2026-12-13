@@ -2,37 +2,33 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 
 import { EventGameCore } from "../../event-server/game-core.js";
+import { balanceHash } from "../../src/core/balance.js";
+import { checkCompatibility } from "../../src/core/sim/compat.js";
+import { decodeInput } from "../../src/core/sim/checkpoint.js";
 import { hashCanonicalV1 } from "./canonical.js";
 
 const INTERNAL_REASONS = ["dead", "core_cap"];
 const EXTERNAL_REASONS = ["wallclock", "reconnect_expired", "second_disconnect", "abandoned"];
-const EVENT_MAX_SECONDS = 3600;
 const TRACE_INTERVAL = 4;
-
-function decodeInput(mask) {
-  return {
-    up: (mask & 1) !== 0,
-    down: (mask & 2) !== 0,
-    left: (mask & 4) !== 0,
-    right: (mask & 8) !== 0,
-  };
-}
 
 function finishExternally(core, reason) {
   assert.equal(core.finished, false, `Core finished before external termination (${reason})`);
-  if (reason === "wallclock") core.finished = true;
+  core.finishExternally(reason);
+  assert.equal(core.endReason, reason);
 }
 
 export function replayEvent(record, { stopAt, checkpointAt, onStep } = {}) {
   const { start, seed, inputs, commands, endStepTick, endReason } = record;
   assert.equal(record.format, 1);
   assert.equal(record.mode, "event");
-  assert.equal(record.engineVersion, 1);
-  assert.equal(record.balanceHash, "legacy-v1");
+  checkCompatibility(record, balanceHash());
   assert.ok(start.kind === "fresh" || (start.kind === "checkpoint" && start.checkpoint), "Invalid replay start");
 
+  let core = new EventGameCore(seed, start.kind === "checkpoint" ? start.checkpoint : null);
+  // S1 fixtures count from zero even when a v1 checkpoint starts mid-game.
+  const firstBoundary = record.balanceHash === "legacy-v1" ? 0 : core.stepTick;
   const finalStep = stopAt === undefined ? endStepTick : stopAt;
-  assert.ok(Number.isSafeInteger(finalStep) && finalStep >= 0, "Invalid replay stop step");
+  assert.ok(Number.isSafeInteger(finalStep) && finalStep >= firstBoundary, "Invalid replay stop step");
   // A golden may replay a prefix via the harness-only stopAt marker. Only
   // these unfinished records may omit both endStepTick and endReason.
   if (endStepTick !== undefined || endReason !== undefined) {
@@ -40,12 +36,12 @@ export function replayEvent(record, { stopAt, checkpointAt, onStep } = {}) {
     assert.ok([...INTERNAL_REASONS, ...EXTERNAL_REASONS].includes(endReason), "Invalid replay end reason");
   }
   if (checkpointAt !== undefined) {
-    assert.ok(Number.isSafeInteger(checkpointAt) && checkpointAt > 0 && checkpointAt < finalStep,
+    assert.ok(Number.isSafeInteger(checkpointAt) && checkpointAt > firstBoundary && checkpointAt < finalStep,
       "Checkpoint round trip must be between the start and final steps");
   }
 
   const lastRecordedStep = endStepTick ?? Infinity;
-  let previousInputStep = 0;
+  let previousInputStep = firstBoundary;
   for (const [step, mask] of inputs) {
     assert.ok(Number.isSafeInteger(step) && step > previousInputStep && step <= lastRecordedStep,
       `Invalid input step ${step}`);
@@ -54,7 +50,7 @@ export function replayEvent(record, { stopAt, checkpointAt, onStep } = {}) {
   }
   const commandSequences = new Set();
   for (const [atStep, seq, command] of commands) {
-    assert.ok(Number.isSafeInteger(atStep) && atStep >= 0 && atStep <= lastRecordedStep,
+    assert.ok(Number.isSafeInteger(atStep) && atStep >= firstBoundary && atStep <= lastRecordedStep,
       `Invalid command boundary ${atStep}`);
     assert.ok(Number.isSafeInteger(seq) && seq >= 0 && !commandSequences.has(seq), `Invalid command sequence ${seq}`);
     assert.equal(command.type, "choose");
@@ -62,7 +58,6 @@ export function replayEvent(record, { stopAt, checkpointAt, onStep } = {}) {
     commandSequences.add(seq);
   }
 
-  let core = new EventGameCore(seed, start.kind === "checkpoint" ? start.checkpoint : null);
   const initialRandomState = core.random.getState();
   const scheduled = [...commands].sort(([aStep, aSeq], [bStep, bSeq]) => aStep - bStep || aSeq - bSeq);
   const commandResults = [];
@@ -70,8 +65,6 @@ export function replayEvent(record, { stopAt, checkpointAt, onStep } = {}) {
   let commandIndex = 0;
   let restoredAt = null;
 
-  // v1 checkpoints have no replay clock or choice ID. The fixture starts at
-  // boundary 0, and choose() applies the option to the current pending choice.
   function applyCommands(atStep) {
     while (scheduled[commandIndex]?.[0] === atStep) {
       const [, seq, command] = scheduled[commandIndex++];
@@ -88,8 +81,8 @@ export function replayEvent(record, { stopAt, checkpointAt, onStep } = {}) {
     }
   }
 
-  onStep?.(core, 0);
-  for (let step = 1; step <= finalStep; step += 1) {
+  onStep?.(core, firstBoundary);
+  for (let step = firstBoundary + 1; step <= finalStep; step += 1) {
     assert.equal(core.finished, false, `Core finished at step ${step - 1} before target ${finalStep}`);
     applyCommands(step - 1);
     if (step - 1 === checkpointAt) {
@@ -106,11 +99,7 @@ export function replayEvent(record, { stopAt, checkpointAt, onStep } = {}) {
   }
 
   // Capture the internal cause before final-boundary commands can change HP.
-  let internalReason = null;
-  if (core.finished) {
-    if (core.player.hp <= 0) internalReason = "dead";
-    else if (core.elapsed >= EVENT_MAX_SECONDS) internalReason = "core_cap";
-  }
+  const internalReason = core.finished ? core.endReason : null;
   applyCommands(finalStep);
 
   if (stopAt === undefined) {

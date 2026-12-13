@@ -77,7 +77,7 @@ function getBossRepelVelocity(scene, enemy) {
 
 function pickEnemyType(scene) {
   const tier = pickEnemyTier(scene);
-  const pool = tuning.typesByTier[tier] || TIER_TO_TYPES.mid || ["grunt"];
+  const pool = tuning.typesByTier[tier] || tuning.typesByTier.mid || ["grunt"];
   if (!pool.length) {
     return "grunt";
   }
