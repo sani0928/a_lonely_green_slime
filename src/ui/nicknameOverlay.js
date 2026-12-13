@@ -117,14 +117,15 @@ export function showNicknameOverlay(scene) {
   if (input) input.disabled = true;
   if (confirmBtn) confirmBtn.disabled = true;
   if (descEl) descEl.textContent = t("overlay.checkingPlayer");
-  ranking.prepare().then(value => {
+  function showProfile(value) {
     if (closed) return;
     profile = value;
     const player = profile.player;
     if (descEl) {
+      const unavailableKey = profile.error ? "overlay.recheckOnPlay" : "overlay.unrecorded";
       descEl.textContent = player
         ? t("overlay.playerDescription", { player: playerLabel(player) })
-        : t(profile.mode === "legacy" ? "overlay.nicknameDescription" : "overlay.unrecorded");
+        : t(profile.mode === "legacy" ? "overlay.nicknameDescription" : unavailableKey);
     }
     if (confirmBtn) confirmBtn.disabled = false;
     if (input) {
@@ -133,7 +134,8 @@ export function showNicknameOverlay(scene) {
       input.focus();
       input.select();
     }
-  });
+  }
+  ranking.prepare().then(showProfile);
   if (errorEl) {
     errorEl.textContent = "";
   }
@@ -195,7 +197,15 @@ export function showNicknameOverlay(scene) {
       input.disabled = true;
       if (confirmBtn) confirmBtn.disabled = true;
       try {
-        await ranking.rename(profile, result.nickname);
+        const { replacement } = await ranking.rename(profile, result.nickname);
+        if (closed) return;
+        if (replacement) {
+          // Never apply a name typed for a different cookie or a stale profile.
+          saving = false;
+          showProfile(replacement);
+          if (errorEl) errorEl.textContent = t(replacement.error ? "overlay.renameFailed" : "overlay.profileChanged");
+          return;
+        }
       } catch (error) {
         if (closed) return;
         if (error.status === 400 || error.status === 429) {
@@ -207,11 +217,11 @@ export function showNicknameOverlay(scene) {
           input.focus();
           return;
         }
-        // A lost credential never authorizes a replacement identity for this game.
-        profile.mode = "unavailable";
-        profile.error = error;
+        saving = false;
+        showProfile({ mode: "unavailable", error });
+        if (errorEl) errorEl.textContent = t("overlay.renameFailed");
+        return;
       }
-      if (closed) return;
     }
     // Keep a tagged Player label out of legacy writes after a flag change.
     currentNicknameForSubmit = profile.mode === "legacy" ? result.nickname : "";

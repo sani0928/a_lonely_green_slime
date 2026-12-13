@@ -42,27 +42,36 @@ async function request(path, { signal, ...options } = {}) {
 }
 
 export function createRankingClient() {
-  let token;
   let pending;
+  let sawPathFlag = false;
 
   async function bootstrap(signal) {
     const data = await request("/api/players/csrf/", { signal });
-    if (!data.csrf_token) throw new Error("Missing CSRF token");
-    token = data.csrf_token;
-    return data.scores_new_path_enabled === true;
+    if (typeof data.csrf_token !== "string" || !data.csrf_token) throw new Error("Missing CSRF token");
+    const enabled = data.scores_new_path_enabled;
+    // A pre-PR 5 backend returns only the token. Once this server has
+    // advertised a flag, a missing or malformed flag cannot authorize legacy.
+    if (!sawPathFlag && Object.keys(data).length === 1) return { enabled: false };
+    if (typeof enabled !== "boolean") throw new Error("Invalid ranking capability");
+    sawPathFlag = true;
+    return { enabled, token: data.csrf_token };
   }
 
-  async function write(path, body, { method = "POST", retrySubmission = false, signal } = {}) {
+  async function write(path, body, { auth, method = "POST", retrySubmission = false, signal }) {
     let refreshed = false;
     for (;;) {
       try {
         return await request(path, {
-          method, body, signal, headers: { "Content-Type": "application/json", "X-CSRFToken": token },
+          method, body, signal, headers: { "Content-Type": "application/json", "X-CSRFToken": auth.token },
         });
       } catch (error) {
         if (!refreshed && error.status === 403 && error.code === "csrf_failed") {
           refreshed = true;
-          if (await bootstrap(signal)) continue;
+          const fresh = await bootstrap(signal);
+          if (fresh.enabled) {
+            auth.token = fresh.token;
+            continue;
+          }
         }
         // Only a run submission has a durable, idempotent receipt.
         if (retrySubmission && (!error.status || error.status >= 500)) {
@@ -76,15 +85,19 @@ export function createRankingClient() {
 
   async function initialize(signal) {
     if (window.location.hostname.endsWith(".vercel.app")) return { mode: "unavailable" };
-    if (!await bootstrap(signal)) return { mode: "legacy" };
+    const auth = await bootstrap(signal);
+    if (!auth.enabled) return { mode: "legacy" };
     let player;
     try {
       player = await request("/api/players/me/", { signal });
     } catch (error) {
       if (error.status !== 401 || !credentialErrors.has(error.code)) throw error;
-      player = await write("/api/players/", "{}", { signal });
+      player = await write("/api/players/", "{}", { auth, signal });
     }
-    return { mode: "player", player };
+    if (!player?.player_id || !player.public_tag || !player.display_name) {
+      throw new Error("Invalid player profile");
+    }
+    return { mode: "player", player, auth };
   }
 
   async function initializeUnderLock(signal) {
@@ -95,30 +108,43 @@ export function createRankingClient() {
   }
 
   function prepare(signal = AbortSignal.timeout?.(5000)) {
-    // Share one initialization between boot, nickname confirmation and this
-    // round. Other tabs must recheck the cookie after acquiring the lock.
-    pending ??= initializeUnderLock(signal).catch(error => ({ mode: "unavailable", error }));
+    // Coalesce only concurrent lookups. A completed menu lookup is a preview,
+    // never the authority for a later game, even when that lookup failed.
+    pending ??= initializeUnderLock(signal)
+      .catch(error => ({ mode: "unavailable", error }))
+      .finally(() => { pending = null; });
     return pending;
+  }
+
+  async function recheck(signal = AbortSignal.timeout?.(5000)) {
+    // Let a pending first credential finish setting its cookie before rereading
+    // it. This also serializes issuance in this tab without Web Locks.
+    if (pending) await pending;
+    return prepare(signal);
   }
 
   async function rename(profile, name) {
     if (profile.mode === "player" && profile.player.display_name !== name) {
+      const latest = await recheck();
+      if (latest.mode !== "player" || latest.player.player_id !== profile.player.player_id ||
+          latest.player.display_name !== profile.player.display_name) {
+        return { replacement: latest };
+      }
       profile.player = await write("/api/players/me/", JSON.stringify({ display_name: name }), {
-        method: "PATCH",
+        method: "PATCH", auth: latest.auth,
       });
     }
+    return {};
   }
 
   async function start() {
     // A restart can require initialization as well as issuance. Bound both
     // together so play cannot get ahead of the server's five-second tolerance.
     const signal = AbortSignal.timeout?.(5000);
-    const prepared = prepare(signal);
-    pending = null;
-    const profile = await prepared;
+    const profile = await recheck(signal);
     if (profile.mode !== "player") return profile;
     try {
-      const run = await write("/api/scores/runs/", "{}", { signal });
+      const run = await write("/api/scores/runs/", "{}", { auth: profile.auth, signal });
       if (!run.run_id) throw new Error("Missing score run");
       return { ...profile, run };
     } catch (error) {
@@ -127,7 +153,7 @@ export function createRankingClient() {
   }
 
   async function submit(round, result) {
-    const { mode, error, run } = await round;
+    const { mode, error, run, auth } = await round;
     if (mode === "legacy") {
       submitPlayLog({
         ...result.playlog, anonymous_id: getOrCreateAnonymousId(), run_id: getNextRunId(),
@@ -140,7 +166,7 @@ export function createRankingClient() {
       throw Object.assign(new Error("Ranking unavailable"), { cause: error, unrecorded: true });
     }
     const body = scoreRunBody(run.run_id, result);
-    return write(`/api/scores/runs/${run.run_id}/submit/`, body, { retrySubmission: true });
+    return write(`/api/scores/runs/${run.run_id}/submit/`, body, { auth, retrySubmission: true });
   }
 
   return { prepare, rename, start, submit };

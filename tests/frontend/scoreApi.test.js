@@ -20,6 +20,7 @@ const submit = runs + "first/submit/";
 const player = { display_name: "Player", public_tag: "SLIME1", player_id: "one" };
 const issued = { run_id: "first" };
 const enabled = { csrf_token: "masked", scores_new_path_enabled: true };
+const disabled = { csrf_token: "masked", scores_new_path_enabled: false };
 const accepted = { ...player, status: "created", run_status: "accepted" };
 const result = {
   score: 120, baseScore: 120, playSeconds: 32.25, isClear: false, nickname: "Slime",
@@ -79,6 +80,142 @@ test("disabled server retains both legacy endpoints without player writes", asyn
   assert.deepEqual(calls.map(c => c.path), [csrf, "/api/playlogs/", "/api/scores/"]);
   assert.equal(JSON.parse(calls[1].body).final_score, 120);
   assert.equal(JSON.parse(calls[2].body).nickname, "Slime");
+});
+
+test("the first game recovers after a one-off boot failure", async t => {
+  const client = createRankingClient();
+  const calls = api(t, [new TypeError("offline"), enabled, player, issued, accepted]);
+  assert.equal((await client.prepare()).mode, "unavailable");
+  const first = await client.start();
+  assert.equal(first.mode, "player");
+  await client.submit(first, result);
+  assert.deepEqual(calls.map(c => c.path), [csrf, csrf, me, runs, submit]);
+});
+
+test("a token-only pre-flag server keeps its legacy contract", async t => {
+  const client = createRankingClient();
+  const tokenOnly = { csrf_token: "older" };
+  const calls = api(t, [tokenOnly, tokenOnly, {}, { nickname: "Slime" }]);
+  await client.prepare();
+  await client.submit(client.start(), result);
+  assert.deepEqual(calls.map(c => c.path), [csrf, csrf, "/api/playlogs/", "/api/scores/"]);
+});
+
+test("off to on while in the menu never sends the first score or log to legacy", async t => {
+  const client = createRankingClient();
+  const calls = api(t, [disabled, enabled, player, issued, accepted]);
+  assert.equal((await client.prepare()).mode, "legacy");
+  await client.submit(client.start(), result);
+  assert.deepEqual(calls.map(c => c.path), [csrf, csrf, me, runs, submit]);
+});
+
+test("on to off before play selects legacy for that round even if the next lookup is on", async t => {
+  const client = createRankingClient();
+  const calls = api(t, [enabled, player, disabled, enabled, player, {}, { nickname: "Slime" }]);
+  assert.equal((await client.prepare()).mode, "player");
+  const first = await client.start();
+  assert.equal(first.mode, "legacy");
+  assert.equal((await client.prepare()).mode, "player");
+  await client.submit(first, result);
+  assert.deepEqual(calls.map(c => c.path), [csrf, me, csrf, csrf, me, "/api/playlogs/", "/api/scores/"]);
+});
+
+test("a newer lookup cannot change an issued run's endpoint, token or retry body", async t => {
+  const client = createRankingClient();
+  const calls = api(t, [enabled, player, issued, { ...disabled, csrf_token: "later" },
+    new TypeError("response lost"), accepted]);
+  const first = await client.start();
+  assert.equal((await client.prepare()).mode, "legacy");
+  await client.submit(first, result);
+  assert.deepEqual(calls.map(c => c.path), [csrf, me, runs, csrf, submit, submit]);
+  assert.equal(calls[4].body, calls[5].body);
+  assert.equal(calls[5].headers["X-CSRFToken"], "masked");
+});
+
+test("failed first-game rechecks cannot reuse legacy or an old Player", async t => {
+  const replies = [];
+  const calls = api(t, replies);
+  for (const [index, failureReplies] of [
+    [new TypeError("offline")], [failure(503, "unavailable")], [{ csrf_token: "missing-flag" }],
+    [{ ...enabled, scores_new_path_enabled: "false" }], [enabled, failure(403, "player_banned")],
+    [enabled, failure(429, "throttled")], [enabled, {}],
+  ].entries()) {
+    const client = createRankingClient();
+    const boot = index % 2 ? [enabled, player] : [disabled];
+    replies.push(...boot, ...failureReplies);
+    assert.equal((await client.prepare()).mode, index % 2 ? "player" : "legacy");
+    await assert.rejects(client.submit(client.start(), result), { unrecorded: true });
+    assert.ok(calls.splice(0).every(c => [csrf, me].includes(c.path)));
+  }
+});
+
+test("first game rereads the active cookie and replaces an expired credential once", async t => {
+  const client = createRankingClient();
+  const other = { player_id: "two", display_name: "Other", public_tag: "OTHER2" };
+  const calls = api(t, [enabled, player, enabled, failure(401, "credential_expired"), other, issued]);
+  assert.deepEqual((await client.prepare()).player, player);
+  const first = await client.start();
+  assert.deepEqual(first.player, other);
+  assert.deepEqual(calls.map(c => c.path), [csrf, me, csrf, me, create, runs]);
+});
+
+test("an in-flight boot issuance finishes before the fresh game lookup, without a duplicate POST", async t => {
+  const client = createRankingClient();
+  const created = Promise.withResolvers();
+  const current = { ...player, display_name: "Renamed" };
+  const calls = api(t, [enabled, failure(401, "credential_missing"), created.promise,
+    enabled, current, issued]);
+  const boot = client.prepare();
+  await tick();
+  assert.equal(client.prepare(), boot);
+  const game = client.start();
+  await tick();
+  assert.deepEqual(calls.map(c => c.path), [csrf, me, create]);
+  created.resolve(Response.json(player));
+  assert.deepEqual((await boot).player, player);
+  assert.deepEqual((await game).player, current);
+  assert.deepEqual(calls.map(c => c.path), [csrf, me, create, csrf, me, runs]);
+});
+
+test("two tabs entering together issue only one credential and distinct runs", async t => {
+  let queue = Promise.resolve();
+  Object.defineProperty(navigator, "locks", { configurable: true, value: {
+    request(name, options, callback) {
+      assert.equal(name, "als-player-init");
+      queue = queue.then(callback);
+      return queue;
+    },
+  } });
+  t.after(() => { delete navigator.locks; });
+  let issuances = 0;
+  let games = 0;
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === csrf) return Response.json(enabled);
+    if (path === me) return issuances ? Response.json(player) : failure(401, "credential_missing");
+    if (path === create) {
+      await tick();
+      issuances++;
+      return Response.json(player);
+    }
+    assert.equal(path, runs);
+    return Response.json({ run_id: String(++games) });
+  });
+  const [one, two] = await Promise.all([createRankingClient().start(), createRankingClient().start()]);
+  assert.equal(issuances, 1);
+  assert.deepEqual(one.player, two.player);
+  assert.notEqual(one.run.run_id, two.run.run_id);
+});
+
+test("a late off response from boot cannot decide a game already waiting to start", async t => {
+  const client = createRankingClient();
+  const old = Promise.withResolvers();
+  const calls = api(t, [old.promise, enabled, player, issued]);
+  const boot = client.prepare();
+  const first = client.start();
+  old.resolve(Response.json(disabled));
+  assert.equal((await boot).mode, "legacy");
+  assert.equal((await first).mode, "player");
+  assert.deepEqual(calls.map(c => c.path), [csrf, csrf, me, runs]);
 });
 
 test("preview, ban, throttle, server and connectivity failures never write legacy or reissue", async t => {
@@ -187,7 +324,7 @@ test("Google and event sessions stay separate when signup rotates the ranking CS
   const client = createRankingClient();
   const account = { authenticated: true, nickname: "EventOnly" };
   const calls = api(t, [enabled, player, account, { ...account, authoritative_ready: false },
-    { ...enabled, csrf_token: "event" }, {}, failure(403, "csrf_failed"),
+    { ...enabled, csrf_token: "event" }, {}, enabled, player, failure(403, "csrf_failed"),
     { ...enabled, csrf_token: "regular" }, issued, accepted]);
   const profile = await client.prepare();
   assert.deepEqual(await getGoogleSession(), account);
@@ -196,10 +333,11 @@ test("Google and event sessions stay separate when signup rotates the ranking CS
   assert.equal(calls[5].headers.get("X-CSRFToken"), "event");
   assert.equal(profile.player.display_name, "Player");
   await client.submit(client.start(), result);
-  assert.equal(calls[8].headers["X-CSRFToken"], "regular");
-  assert.equal(calls[9].body.includes("EventOnly"), false);
+  assert.equal(calls[10].headers["X-CSRFToken"], "regular");
+  assert.equal(calls[11].headers["X-CSRFToken"], "regular");
+  assert.equal(calls[11].body.includes("EventOnly"), false);
   assert.deepEqual(calls.map(c => c.path), [csrf, me, "/auth/me/", "/api/events/current/",
-    csrf, "/api/events/consent/", runs, csrf, runs, submit]);
+    csrf, "/api/events/consent/", csrf, me, runs, csrf, runs, submit]);
 });
 
 test("ending an ordinary game twice while issuance is pending sends one combined clear", async t => {
@@ -228,7 +366,8 @@ test("ending an ordinary game twice while issuance is pending sends one combined
 function fakeDocument(t) {
   const elements = {};
   for (const id of ["overlay", "overlay-score-text", "overlay-nickname-value", "status-text", "restart-btn", "leaderboard-list",
-    "nickname-overlay", "nickname-overlay-confirm", "nickname-overlay-input", "nickname-overlay-description"]) {
+    "nickname-overlay", "nickname-overlay-confirm", "nickname-overlay-input", "nickname-overlay-description",
+    "nickname-overlay-error"]) {
     elements[id] = Object.assign(new EventTarget(), {
       querySelector() { return null; }, classList: { add() {}, remove() {}, toggle() {} },
       setAttribute() {}, focus() {}, select() {}, textContent: "", style: {},
@@ -241,6 +380,24 @@ function fakeDocument(t) {
   return elements;
 }
 
+test("a nickname edited against an old profile cannot overwrite the replacement Player", async t => {
+  const els = fakeDocument(t);
+  const replacement = { player_id: "two", display_name: "Other", public_tag: "OTHER2" };
+  const calls = api(t, [enabled, player, enabled, replacement, enabled, replacement, issued]);
+  const games = [];
+  showNicknameOverlay({ scene: {}, startGameWithMenuFade: () => games.push(ranking.start()) });
+  await tick();
+  const confirm = els["nickname-overlay-confirm"].onclick;
+  els["nickname-overlay-input"].value = "Old edit";
+  await Promise.all([confirm(), confirm()]);
+  assert.equal(games.length, 0);
+  assert.equal(els["nickname-overlay-input"].value, replacement.display_name);
+  assert.equal(els["nickname-overlay-error"].textContent, "overlay.profileChanged");
+  await confirm();
+  assert.deepEqual((await games[0]).player, replacement);
+  assert.deepEqual(calls.map(c => c.path), [csrf, me, csrf, me, csrf, me, runs]);
+});
+
 test("menu PATCH shows the fixed tag and restart gets a fresh run despite late first receipt", async t => {
   const timers = createManualTimers();
   t.mock.method(globalThis, "setTimeout", timers.setTimeout);
@@ -250,7 +407,7 @@ test("menu PATCH shows the fixed tag and restart gets a fresh run despite late f
   const els = fakeDocument(t);
   const late = Promise.withResolvers();
   const updated = { ...player, display_name: "초록" };
-  const calls = api(t, [enabled, player, updated, issued, late.promise, enabled, updated,
+  const calls = api(t, [enabled, player, enabled, player, updated, enabled, updated, issued, late.promise, enabled, updated,
     { run_id: "second" }, { ...updated, run_status: "flagged" }, []]);
   const scene = Object.assign(new GameScene(), { events: { once() {} } });
   setupOverlayCallbacks({ scene: { stop() {}, start: () => scene.beginRanking() } });
@@ -260,9 +417,9 @@ test("menu PATCH shows the fixed tag and restart gets a fresh run despite late f
   assert.equal(playerLabel(player), "Player #SLIME1");
   els["nickname-overlay-input"].value = "초록";
   await els["nickname-overlay-confirm"].onclick();
-  assert.equal(calls[2].method, "PATCH");
-  assert.equal(calls[2].headers["X-CSRFToken"], "masked");
-  assert.deepEqual(JSON.parse(calls[2].body), { display_name: "초록" });
+  const patch = calls.find(c => c.method === "PATCH");
+  assert.equal(patch.headers["X-CSRFToken"], "masked");
+  assert.deepEqual(JSON.parse(patch.body), { display_name: "초록" });
   const clear = { ...result, isClear: true, baseScore: 100, score: 150 };
   const first = window.showGameOverOverlay(clear, ranking.submit(scene.scoreRound, clear));
   await tick();
@@ -278,5 +435,5 @@ test("menu PATCH shows the fixed tag and restart gets a fresh run despite late f
   assert.equal(els["overlay-nickname-value"].textContent, "초록 #SLIME1");
   assert.equal(els["status-text"].textContent, "overlay.scoreFlagged");
   assert.deepEqual(calls.map(c => c.path.split("?")[0]),
-    [csrf, me, me, runs, submit, csrf, me, runs, runs + "second/submit/", "/api/scores/"]);
+    [csrf, me, csrf, me, me, csrf, me, runs, submit, csrf, me, runs, runs + "second/submit/", "/api/scores/"]);
 });
