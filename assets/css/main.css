@@ -156,6 +156,28 @@ canvas {
   gap: 12px;
 }
 
+/* The legacy event server keeps simulating while the player chooses. */
+#upgrade-overlay.event-choice {
+  justify-content: flex-end;
+  padding-bottom: max(16px, env(safe-area-inset-bottom));
+  background: linear-gradient(transparent 35%, rgba(0, 0, 0, 0.55));
+}
+#upgrade-overlay.event-choice .overlay-panel {
+  box-sizing: border-box;
+  padding: 16px;
+  text-align: center;
+}
+#upgrade-overlay.event-choice .primary-btn {
+  min-height: 44px;
+}
+#upgrade-overlay.event-choice #upgrade-options {
+  margin-bottom: 0;
+}
+#upgrade-overlay.event-choice #upgrade-description,
+#upgrade-overlay.event-choice #overlay-stats-badges {
+  display: none;
+}
+
 .upgrade-overlay-stats-bar {
   display: none;
   flex-wrap: wrap;

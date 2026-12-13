@@ -11,6 +11,7 @@ import {
   getScaleForSize,
 } from "../render/entitySprites.js";
 import { getLocale, t } from "../i18n.js";
+import { EventChoice } from "../ui/eventChoice.js";
 
 const reconnectWindowMs = 30_000;
 const connectAttemptMs = 5_000;
@@ -47,6 +48,7 @@ export default class EventGameScene extends GameScene {
     }).setScrollFactor(0).setDepth(100);
     this.events.once("shutdown", () => {
       this.leaving = true;
+      this.clearEventChoice();
       clearTimeout(this.reconnectTimer);
       clearTimeout(this.saveTimer);
       this.reconnectRequest?.abort();
@@ -57,6 +59,7 @@ export default class EventGameScene extends GameScene {
   }
 
   connect(entry) {
+    this.clearEventChoice();
     if (!entry?.ws_url) return this.returnToMenu(t("event.webSocketNotConfigured"));
     // The local develop server pins both first connections and retries to its proxy.
     const socket = new WebSocket(import.meta.env?.DEV_EVENT_WS_URL || entry.ws_url);
@@ -73,12 +76,17 @@ export default class EventGameScene extends GameScene {
         this.acceptsInput = message.type === "ready";
       }
       if (message.type === "ready") {
+        this.clearEventChoice();
+        this.eventChoice = new EventChoice(this, socket);
+        if (message.lastChoiceResult) this.eventChoice.result(message.lastChoiceResult);
         this.inputSequence = message.last_input_sequence ?? this.inputSequence;
         this.lastInputSentAt = -Infinity;
         this.eventNoticeText.setText(t("event.serverAuthoritative"));
       }
-      if (message.type === "ready" || message.type === "state") this.applyServerState(message.state);
+      if (this.acceptsInput && (message.type === "ready" || message.type === "state")) this.applyServerState(message.state);
+      if (message.type === "choice_result") this.eventChoice?.result(message);
       if (message.type === "saving") {
+        this.clearEventChoice();
         this.saveTimer ??= setTimeout(() => this.returnToMenu(t("event.saveFailed")), saveWaitMs);
         this.eventNoticeText.setText(t(message.status === "retrying" ? "event.retryingSave" : "event.saving"));
       }
@@ -88,6 +96,9 @@ export default class EventGameScene extends GameScene {
     socket.onclose = ({ code }) => {
       clearTimeout(timer);
       if (this.leaving || this.socket !== socket) return;
+      this.clearEventChoice();
+      this.acceptsInput = false;
+      this.socket = null;
       if (code === 4003 || code === 4004) return this.returnToMenu(t("event.runEnded"));
       if (this.reconnectDeadline) this.scheduleReconnect();
       else this.retryConnection();
@@ -134,6 +145,11 @@ export default class EventGameScene extends GameScene {
     this.returnToMenu(t("event.finished", { score: result.score.toLocaleString(getLocale()) }));
   }
 
+  clearEventChoice() {
+    this.eventChoice?.clear();
+    this.eventChoice = null;
+  }
+
   applyServerState(state) {
     if (!state?.player) return;
     this.elapsedTime = Number(state.elapsed) || 0;
@@ -161,6 +177,7 @@ export default class EventGameScene extends GameScene {
     );
     this.serverCellProjectiles = state.cellProjectiles || [];
     HudSystem.updateDashboard(this);
+    this.eventChoice?.sync(state);
   }
 
   syncEnemies(enemies) {
@@ -263,7 +280,7 @@ export default class EventGameScene extends GameScene {
   }
 
   sendInput(time) {
-    const next = {
+    const next = this.eventChoice?.open ? { up: false, down: false, left: false, right: false } : {
       up: this.cursors.up.isDown || this.wasd.up.isDown,
       down: this.cursors.down.isDown || this.wasd.down.isDown,
       left: this.cursors.left.isDown || this.wasd.left.isDown,
@@ -284,6 +301,7 @@ export default class EventGameScene extends GameScene {
   returnToMenu(message) {
     if (this.leaving) return;
     this.leaving = true;
+    this.clearEventChoice();
     storeEventRun(null);
     this.socket?.close();
     window.alert(message);
