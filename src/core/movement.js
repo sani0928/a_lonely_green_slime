@@ -1,4 +1,4 @@
-import { PLAYER_SPEED_CAP, PLAYER_SPEED_RAMP_SEC } from "../config/constants.js";
+import { PLAYER_SPEED_CAP, PLAYER_SPEED_RAMP_SEC } from "./balance.js";
 
 export function movementVector(input = {}) {
   let x = (input.right ? 1 : 0) - (input.left ? 1 : 0);
@@ -12,8 +12,8 @@ export function movementVector(input = {}) {
 }
 
 export function playerSpeedAt(elapsedSeconds, baseSpeed) {
-  const cap = PLAYER_SPEED_CAP ?? 320;
-  const ramp = PLAYER_SPEED_RAMP_SEC ?? 500;
+  const cap = PLAYER_SPEED_CAP;
+  const ramp = PLAYER_SPEED_RAMP_SEC;
   return baseSpeed + (cap - baseSpeed) * (1 - Math.exp(-Math.max(0, elapsedSeconds) / ramp));
 }
 

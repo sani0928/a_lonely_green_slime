@@ -1,11 +1,13 @@
 import { hasBadge } from "./badgeSystem.js";
 import { advanceCellAngle, cellPosition } from "../core/cellRules.js";
 
-const POOL_MAX_CELLS = 24;
+import { BALANCE } from "../core/balance.js";
+
+const { cells, modes: { regular } } = BALANCE;
 
 export function initCellProjectiles(scene) {
   // 실제 활성 최대 탄환 수(업그레이드/뱃지로 증가)는 이 풀 크기 이하로만 사용
-  const max = POOL_MAX_CELLS;
+  const max = regular.cellPoolSize;
   const player = scene.player;
 
   // 탄환 본체 생성
@@ -14,7 +16,7 @@ export function initCellProjectiles(scene) {
     b.setScale(1);
     b.setImmovable(true);
     b.body.allowGravity = false;
-    b.setCircle(3);
+    b.setCircle(regular.cellHitRadius);
     // 플레이어 슬라임과 동일한 계열의 초록색 틴트
     b.setTint(0x46d278);
   }
@@ -38,12 +40,12 @@ export function updateCellCountByKills(scene) {
   const maxCount = scene.cellMaxCount;
   const kills = scene.killCount || 0;
 
-  let step = 50;
-  let threshold = 50;
+  let step = regular.cellKillStep;
+  let threshold = regular.cellKillStep;
 
   while (kills >= threshold && count < maxCount) {
     count += 1;
-    step += 50;
+    step += regular.cellKillStep;
     threshold += step;
   }
 
@@ -56,12 +58,12 @@ export function getNextCellKillThreshold(scene) {
   const maxCount = scene.cellMaxCount;
   const kills = scene.killCount || 0;
 
-  let step = 50;
-  let threshold = 50;
+  let step = regular.cellKillStep;
+  let threshold = regular.cellKillStep;
 
   while (kills >= threshold && count < maxCount) {
     count += 1;
-    step += 50;
+    step += regular.cellKillStep;
     threshold += step;
   }
 
@@ -72,10 +74,6 @@ export function getNextCellKillThreshold(scene) {
   return threshold;
 }
 
-const LOCK_ON_RADIUS = 280;
-const HOMING_SPEED = 320;
-const RETURN_SPEED = 440;
-const RETURN_SNAP_DIST = 24;
 /** buildEnemyGrid와 동일한 셀 크기 (근처 셀만 검사할 때 사용) */
 const GRID_CELL_SIZE = 64;
 
@@ -106,7 +104,7 @@ function getNearestEnemyInRange(scene, x, y, grid = null) {
 
   const preferShooter = hasBadge(scene, "shooter_hunter");
   let nearest = null;
-  let nearestDistSq = LOCK_ON_RADIUS * LOCK_ON_RADIUS;
+  let nearestDistSq = cells.lockOnRadius * cells.lockOnRadius;
 
   const checkTarget = (target) => {
     if (!target || !target.active) return;
@@ -129,7 +127,7 @@ function getNearestEnemyInRange(scene, x, y, grid = null) {
       iterateEnemiesInRange(
         x,
         y,
-        LOCK_ON_RADIUS,
+        cells.lockOnRadius,
         grid,
         GRID_CELL_SIZE,
         (enemy) => {
@@ -137,10 +135,10 @@ function getNearestEnemyInRange(scene, x, y, grid = null) {
         }
       );
       if (nearest) return nearest;
-      nearestDistSq = LOCK_ON_RADIUS * LOCK_ON_RADIUS;
+      nearestDistSq = cells.lockOnRadius * cells.lockOnRadius;
     }
 
-    iterateEnemiesInRange(x, y, LOCK_ON_RADIUS, grid, GRID_CELL_SIZE, checkTarget);
+    iterateEnemiesInRange(x, y, cells.lockOnRadius, grid, GRID_CELL_SIZE, checkTarget);
     checkBosses();
     return nearest;
   }
@@ -152,7 +150,7 @@ function getNearestEnemyInRange(scene, x, y, grid = null) {
       checkTarget(enemy);
     });
     if (nearest) return nearest;
-    nearestDistSq = LOCK_ON_RADIUS * LOCK_ON_RADIUS;
+    nearestDistSq = cells.lockOnRadius * cells.lockOnRadius;
   }
 
   if (scene.enemies) {
@@ -215,15 +213,15 @@ export function updateCellProjectiles(scene, dt) {
         const dx = cellX - b.x;
         const dy = cellY - b.y;
         const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-        if (dist <= RETURN_SNAP_DIST) {
+        if (dist <= cells.returnSnapDistance) {
           b.setData("returning", false);
           b.setVelocity(0, 0);
           b.x = cellX;
           b.y = cellY;
         } else {
-          const playerSpeed = scene.playerSpeed ?? scene.basePlayerSpeed ?? 220;
-          const returnSpeedCap = Math.max(RETURN_SPEED, playerSpeed * 1.6);
-          const speed = Math.min(returnSpeedCap, dist * 8);
+          const playerSpeed = scene.playerSpeed ?? scene.basePlayerSpeed ?? regular.fallbackPlayerSpeed;
+          const returnSpeedCap = Math.max(cells.returnSpeed, playerSpeed * cells.returnPlayerSpeedMultiplier);
+          const speed = Math.min(returnSpeedCap, dist * cells.returnDistanceMultiplier);
           b.setVelocity((dx / dist) * speed, (dy / dist) * speed);
         }
         if (scene.cellEmitter) {
@@ -241,7 +239,7 @@ export function updateCellProjectiles(scene, dt) {
           const dx = target.x - b.x;
           const dy = target.y - b.y;
           const len = Math.sqrt(dx * dx + dy * dy) || 1;
-          b.setVelocity((dx / len) * HOMING_SPEED, (dy / len) * HOMING_SPEED);
+          b.setVelocity((dx / len) * cells.homingSpeed, (dy / len) * cells.homingSpeed);
           if (scene.cellEmitter) {
             scene.cellEmitter.emitParticleAt(b.x, b.y);
           }
@@ -265,7 +263,7 @@ export function updateCellProjectiles(scene, dt) {
         const dx = nearest.x - cellX;
         const dy = nearest.y - cellY;
         const len = Math.sqrt(dx * dx + dy * dy) || 1;
-        b.setVelocity((dx / len) * HOMING_SPEED, (dy / len) * HOMING_SPEED);
+        b.setVelocity((dx / len) * cells.homingSpeed, (dy / len) * cells.homingSpeed);
         if (scene.cellEmitter) {
           scene.cellEmitter.emitParticleAt(b.x, b.y);
         }

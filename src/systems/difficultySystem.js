@@ -11,17 +11,14 @@
   DIFFICULTY_HORIZON_SEC,
   PHASE2_START_SEC,
   PHASE3_START_SEC,
-  PHASE_ENEMY_CAP_P1,
-  PHASE_ENEMY_CAP_P2,
-  PHASE_ENEMY_CAP_P3,
-  PHASE_SPAWN_DELAY_MAX,
-  PHASE_SPAWN_DELAY_MIN,
-  ENDLESS_CAP_STEP_SEC,
-  ENDLESS_CAP_STEP,
-  ENDLESS_CAP_MAX,
 } from "../config/constants.js";
+import { BALANCE } from "../core/balance.js";
 import { randomFrom } from "../core/random.js";
-import { difficultyProfileAt, maxActiveEnemiesAt, phaseAt, pickTier } from "../core/difficulty.js";
+import {
+  difficultyProfileAt, equivalentAttackUpgrades, maxEquivalentAttackUpgrades, maxActiveEnemiesAt, phaseAt, pickTier,
+} from "../core/difficulty.js";
+
+const { difficulty, modes: { regular } } = BALANCE;
 
 export function getCurrentPhase(scene) {
   return phaseAt(scene?.elapsedTime ?? 0);
@@ -40,7 +37,7 @@ export function getPhaseProgress(scene) {
       1
     );
   }
-  const phase3Duration = Math.max(1, (CLEAR_TIME_SEC || 900) - PHASE3_START_SEC);
+  const phase3Duration = Math.max(1, (CLEAR_TIME_SEC) - PHASE3_START_SEC);
   return Phaser.Math.Clamp((t - PHASE3_START_SEC) / phase3Duration, 0, 1);
 }
 
@@ -52,17 +49,14 @@ export function getMaxActiveEnemies(scene) {
 // Assumption: +1 cell ~= +2 attack upgrades.
 export function getPlayerStrength(scene) {
   const attackCount = scene.attackUpgradeCount ?? 0;
-  const attackMax = scene.attackUpgradeMax ?? ATTACK_UPGRADE_MAX ?? 20;
+  const attackMax = scene.attackUpgradeMax ?? ATTACK_UPGRADE_MAX;
 
-  const baseCellCount = scene.cellBaseCount ?? 2;
+  const baseCellCount = scene.cellBaseCount ?? regular.fallbackStrengthBaseCells;
   const cellCount = scene.cellActiveCount ?? baseCellCount;
   const cellMax = scene.cellMaxCount ?? CELL_MAX_COUNT;
 
-  const extraCells = Math.max(0, cellCount - baseCellCount);
-  const extraCellsMax = Math.max(0, cellMax - baseCellCount);
-
-  const equivalentCurrent = attackCount + extraCells * 2;
-  const equivalentMax = Math.max(1, attackMax + extraCellsMax * 2);
+  const equivalentCurrent = equivalentAttackUpgrades(attackCount, cellCount, baseCellCount);
+  const equivalentMax = maxEquivalentAttackUpgrades(attackMax, cellMax, baseCellCount);
 
   return Phaser.Math.Clamp(equivalentCurrent / equivalentMax, 0, 1);
 }
@@ -70,15 +64,15 @@ export function getPlayerStrength(scene) {
 // Spawn pressure in 0..1 based on time(80%) + player strength(20%).
 export function getSpawnPressure(scene) {
   const elapsed = Math.max(0, scene?.elapsedTime ?? 0);
-  const horizon = Math.max(1, DIFFICULTY_HORIZON_SEC || 900);
+  const horizon = Math.max(1, DIFFICULTY_HORIZON_SEC);
   const timeProgress = Phaser.Math.Clamp(Math.min(elapsed, horizon) / horizon, 0, 1);
   const strength = getPlayerStrength(scene);
-  const basePressure = timeProgress * 0.8 + strength * 0.2;
+  const basePressure = timeProgress * difficulty.timePressureWeight + strength * difficulty.strengthPressureWeight;
   if (elapsed < ENDLESS_START_SEC) {
     return Phaser.Math.Clamp(basePressure, 0, 1);
   }
   const endlessMinutes = (elapsed - ENDLESS_START_SEC) / 60;
-  const endlessBonus = Math.min(0.08, endlessMinutes * 0.008);
+  const endlessBonus = Math.min(difficulty.endlessPressureCap, endlessMinutes * difficulty.endlessPressurePerMinute);
   return Phaser.Math.Clamp(basePressure + endlessBonus, 0, 1);
 }
 
@@ -86,16 +80,16 @@ export function updateDifficultyScaling(scene) {
   const t = scene.elapsedTime;
 
   scene.enemyDifficultyFactor =
-    1 + t / (ENEMY_DIFFICULTY_TIME_SCALE || 90);
+    1 + t / ENEMY_DIFFICULTY_TIME_SCALE;
 
-  const speedRamp = ENEMY_SPEED_RAMP_SEC || 420;
-  const speedMax = ENEMY_SPEED_FACTOR_MAX ?? 1.5;
+  const speedRamp = ENEMY_SPEED_RAMP_SEC;
+  const speedMax = ENEMY_SPEED_FACTOR_MAX;
   scene.enemySpeedFactor =
     1 + (speedMax - 1) * (1 - Math.exp(-t / speedRamp));
 
-  const base = scene.basePlayerSpeed ?? 220;
-  const cap = PLAYER_SPEED_CAP ?? 320;
-  const ramp = PLAYER_SPEED_RAMP_SEC ?? 500;
+  const base = scene.basePlayerSpeed ?? regular.fallbackPlayerSpeed;
+  const cap = PLAYER_SPEED_CAP;
+  const ramp = PLAYER_SPEED_RAMP_SEC;
   scene.playerSpeed = base + (cap - base) * (1 - Math.exp(-t / ramp));
 
   const profile = difficultyProfileAt(t, getPlayerStrength(scene));
@@ -108,14 +102,14 @@ function lerp(a, b, t) {
 
 export function getDifficultyProgress(scene) {
   const k = scene.killCount || 0;
-  const killComponent = k / 600;
+  const killComponent = k / difficulty.tierProgressKills;
   return Phaser.Math.Clamp(killComponent, 0, 1);
 }
 
 export function getTierWeights(progress) {
-  const weak = lerp(1.0, 0.2, progress);
-  const mid = lerp(0.0, 0.5, progress);
-  const strong = lerp(0.0, 0.3, progress);
+  const weak = lerp(1, difficulty.weakTierEnd, progress);
+  const mid = lerp(0, difficulty.midTierEnd, progress);
+  const strong = lerp(0, difficulty.strongTierEnd, progress);
   return { weak, mid, strong };
 }
 

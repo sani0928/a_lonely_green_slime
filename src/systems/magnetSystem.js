@@ -1,19 +1,17 @@
 /** Coin magnet effect: pull nearby coins toward the player. */
 
+import { BALANCE } from "../core/balance.js";
 import { hasBadge } from "./badgeSystem.js";
 
-const BASE_RADIUS = 80;
-const PULL_SPEED = 450;
-const STRONG_MAGNET_RADIUS = 300;
-const STRONG_MAGNET_PULL_SPEED = 600;
+const { magnet, modes: { regular } } = BALANCE;
 
 export function applyMagnetEffects(scene, dt) {
   const player = scene.player;
   if (!player || !scene.coins) return;
 
   const hasStrongMagnet = hasBadge(scene, "strong_magnet");
-  const radius = hasStrongMagnet ? STRONG_MAGNET_RADIUS : BASE_RADIUS;
-  const pullSpeed = hasStrongMagnet ? STRONG_MAGNET_PULL_SPEED : PULL_SPEED;
+  const radius = hasStrongMagnet ? regular.strongMagnetRadius : magnet.radius;
+  const pullSpeed = hasStrongMagnet ? regular.strongMagnetPullSpeed : magnet.pullSpeed;
   const radiusSq = radius * radius;
 
   scene.coins.children.iterate((obj) => {

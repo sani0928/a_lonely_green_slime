@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import { gzip, gunzip } from "node:zlib";
 import { createClient } from "redis";
 import { WebSocketServer } from "ws";
+import { BALANCE, TICK_HZ } from "../src/core/balance.js";
 import { EventGameCore } from "./game-core.js";
 import { createResultStore, runKey } from "./result-store.js";
 
@@ -26,11 +27,11 @@ const port = Number(process.env.PORT || 8081);
 const redisUrl = process.env.EVENT_REDIS_URL || process.env.REDIS_URL;
 const finalizeUrl = process.env.EVENT_FINALIZE_URL;
 const internalSecret = process.env.EVENT_INTERNAL_SECRET;
-const tickMs = 50;
+const tickMs = 1000 / TICK_HZ;
 const snapshotMs = 100;
 const stateSaveMs = 1000;
 const reconnectMs = 30_000;
-const maxPlayMs = 60 * 60 * 1000;
+const maxPlayMs = BALANCE.modes.event.maxSeconds * 1000;
 const allowedOrigin = process.env.EVENT_ALLOWED_ORIGIN || "";
 const compress = promisify(gzip);
 const decompress = promisify(gunzip);
@@ -301,7 +302,7 @@ wss.on("connection", (socket, request) => {
         type: "ready",
         run_id: game.runId,
         state: game.core.snapshot(),
-        max_play_seconds: 3600,
+        max_play_seconds: BALANCE.modes.event.maxSeconds,
         deadline_at: game.startedAt + maxPlayMs,
         last_input_sequence: game.lastInputSequence,
       }));

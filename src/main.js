@@ -1,4 +1,5 @@
 // Phaser bootstrap and scene registration.
+import { BALANCE } from "./core/balance.js";
 import MainMenuScene from "./scenes/MainMenuScene.js";
 import GameScene from "./scenes/GameScene.js";
 import EventGameScene from "./scenes/EventGameScene.js";
@@ -21,8 +22,8 @@ const config = {
   scale: {
     mode: Phaser.Scale.RESIZE,
     autoCenter: Phaser.Scale.CENTER_BOTH,
-    width: 960,
-    height: 540,
+    width: BALANCE.modes.regular.logicalWidth,
+    height: BALANCE.modes.regular.logicalHeight,
   },
   physics: {
     default: "arcade",

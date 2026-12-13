@@ -8,6 +8,7 @@ import {
   getEntityIndexForPlayer,
   getFrameIndex,
 } from "../render/entitySprites.js";
+import { BALANCE } from "../core/balance.js";
 import { movementVector } from "../core/movement.js";
 
 export function handleMovement(scene) {
@@ -49,7 +50,7 @@ export function handleMovement(scene) {
   }
 }
 
-export function applyPlayerDamage(scene, hitMeta = null, baseDamage = 1) {
+export function applyPlayerDamage(scene, hitMeta = null, baseDamage = BALANCE.damage.contact) {
   if (scene.isGameOver) {
     return false;
   }
@@ -61,8 +62,8 @@ export function applyPlayerDamage(scene, hitMeta = null, baseDamage = 1) {
   }
 
   let damage = Math.max(1, Math.round(baseDamage || 1));
-  if (hasBadge(scene, "blood_hungry")) damage += 1;
-  if (hasBadge(scene, "regen")) damage += 1;
+  if (hasBadge(scene, "blood_hungry")) damage += BALANCE.modes.regular.badges.extraDamageTaken;
+  if (hasBadge(scene, "regen")) damage += BALANCE.modes.regular.badges.extraDamageTaken;
 
   scene.playerHp -= damage;
   const maxHp = scene.playerMaxHp ?? scene.playerHp;
@@ -96,7 +97,7 @@ export function onPlayerHitByEnemy(scene, player, enemy, hitMeta = null) {
     return;
   }
   enemy.destroy();
-  applyPlayerDamage(scene, hitMeta, 1);
+  applyPlayerDamage(scene, hitMeta, hitMeta?.source === "projectile" ? BALANCE.damage.projectile : BALANCE.damage.contact);
 }
 
 export function flashOnHit(scene) {

@@ -1,4 +1,4 @@
-import { ATTACK_UPGRADE_AMOUNTS, ATTACK_UPGRADE_MAX, CELL_MAX_COUNT } from "../config/constants.js";
+import { ATTACK_UPGRADE_AMOUNTS, ATTACK_UPGRADE_MAX, BALANCE, CELL_MAX_COUNT } from "./balance.js";
 
 export function upgradeChoices(state) {
   return [
@@ -16,6 +16,6 @@ export function applyUpgradeChoice(state, choice) {
     state.player.attack += ATTACK_UPGRADE_AMOUNTS[count] ?? 0;
     state.attackUpgradeCount = count + 1;
   }
-  if (choice === "hp") state.player.hp = Math.min(state.player.maxHp, state.player.hp + 2);
+  if (choice === "hp") state.player.hp = Math.min(state.player.maxHp, state.player.hp + BALANCE.healthUpgradeAmount);
   return true;
 }

@@ -57,6 +57,7 @@ import {
   stopSceneBgm,
   switchSceneBgm,
 } from "../systems/bgmSystem.js";
+import { BALANCE } from "../core/balance.js";
 import { createSeededRandom } from "../core/random.js";
 import { createRunState } from "../core/runState.js";
 
@@ -222,7 +223,7 @@ export default class GameScene extends Phaser.Scene {
       this.player.setScale(baseScale);
 
       if (this.player.body && this.player.body.setCircle) {
-        const radius = 16;
+        const radius = BALANCE.modes.regular.playerHitRadius;
         const offset = 64 - radius;
         this.player.body.setCircle(radius, offset, offset);
       }
@@ -286,9 +287,9 @@ export default class GameScene extends Phaser.Scene {
     this.itemSpawnCount = 0; // Number of spawned fragment chests, used for progressive kill thresholds.
     this.attackUpgradeCount = 0;
     // Badge slots: start at 3, increase every 5 minutes, capped at 8.
-    this.badgeSlotCount = 3;
-    this.badgeSlotMax = 8;
-    this.nextBadgeSlotUnlockTime = 5 * 60; // First slot unlock at 5 minutes.
+    this.badgeSlotCount = BALANCE.modes.regular.badgeSlots.initial;
+    this.badgeSlotMax = BALANCE.modes.regular.badgeSlots.max;
+    this.nextBadgeSlotUnlockTime = BALANCE.modes.regular.badgeSlots.unlockInterval; // First slot unlock at 5 minutes.
 
     this.isPaused = false;
     this.isCountdownRunning = false;
@@ -787,7 +788,7 @@ export default class GameScene extends Phaser.Scene {
       this.elapsedTime >= this.nextBadgeSlotUnlockTime
     ) {
       this.badgeSlotCount += 1;
-      this.nextBadgeSlotUnlockTime += 5 * 60;
+      this.nextBadgeSlotUnlockTime += BALANCE.modes.regular.badgeSlots.unlockInterval;
 
       if (this.sound && this.sound.play) {
         this.sound.play("sfx_alert", { volume: 0.7 });
@@ -860,7 +861,7 @@ export default class GameScene extends Phaser.Scene {
 
     const clearAchieved = this.isClearAchieved || isClear;
     const baseScore = this.score || 0;
-    const finalScore = clearAchieved ? Math.round(baseScore * 1.5) : baseScore;
+    const finalScore = clearAchieved ? Math.round(baseScore * BALANCE.clearScoreMultiplier) : baseScore;
     this.score = finalScore;
 
     if (!this.playLogSent) {
