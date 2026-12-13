@@ -3,7 +3,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 
 import { EventGameCore } from "../../event-server/game-core.js";
-import { canonicalV1, hashCanonicalV1 } from "./canonical.js";
+import { ENEMY_TYPES } from "../../src/config/constants.js";
+import { CANONICAL_ENTITY_FIELDS, EXCLUDED_FIELDS, canonicalV1, hashCanonicalV1 } from "./canonical.js";
 import { replayEvent, replayGolden } from "./replayHarness.js";
 
 const directory = new URL("./golden/", import.meta.url);
@@ -16,6 +17,75 @@ for (const [name, fixture] of fixtures) {
     assert.equal(replayGolden(fixture), fixture.hash, `Canonical v1 hash for ${name}`);
   });
 }
+
+test("the mixed-combat golden reaches knockback, shooter hits, tier spawns and a natural fragment drop", () => {
+  const { record, stopAt, expect } = fixtures.get("mixed-combat.json");
+  const { checkpoint } = record.start;
+  const { knockback, shooter, fragment, spawnedEnemyTypes } = expect.combat;
+  const sample = (step) => replayEvent(record, { stopAt: step }).core;
+
+  assert.equal(sample(knockback.step).enemies.find(({ id }) => id === knockback.id)?.x, knockback.x);
+
+  // The event spawner has no shooter tier entry, so its fixed checkpoint stats
+  // must be checked against the live tuning explicitly.
+  const seededShooter = checkpoint.enemies.find(({ id }) => id === shooter.id);
+  assert.equal(seededShooter.enemyType, "shooter");
+  assert.equal(ENEMY_TYPES.shooter.score, seededShooter.scoreValue, "Mixed-combat golden shooter score");
+
+  const fired = sample(shooter.firedAtStep);
+  const projectile = fired.enemyProjectiles.find(({ id }) => id === shooter.projectileId);
+  assert.equal(projectile?.sourceEnemyId, shooter.id);
+  assert.notEqual(fired.enemies.find(({ id }) => id === shooter.id)?.y, seededShooter.y, "Shooter steered before firing");
+  const beforeHit = sample(shooter.hitAtStep - 1);
+  const afterHit = sample(shooter.hitAtStep);
+  assert.ok(beforeHit.enemyProjectiles.find(({ id }) => id === projectile.id)?.x < projectile.x, "Projectile moved toward player");
+  assert.ok(afterHit.elapsed < projectile.expiresAt);
+  assert.ok(!afterHit.enemyProjectiles.some(({ id }) => id === projectile.id));
+  assert.ok(afterHit.enemies.every(({ x, y }) => Math.hypot(x - afterHit.player.x, y - afterHit.player.y) > 28));
+  assert.equal(afterHit.player.hp, beforeHit.player.hp - 1, "Projectile hit the player");
+
+  const beforeDrop = sample(fragment.droppedAtStep - 1);
+  const afterDrop = sample(fragment.droppedAtStep);
+  assert.equal(beforeDrop.items.length, 0);
+  assert.equal(beforeDrop.killCount, checkpoint.nextItemKillThreshold - 1);
+  assert.equal(afterDrop.killCount, checkpoint.nextItemKillThreshold);
+  assert.deepEqual(afterDrop.items.map(({ id, kind }) => ({ id, kind })), [{ id: fragment.id, kind: "fragment" }]);
+  assert.equal(afterDrop.nextItemKillThreshold, fragment.nextKillThreshold);
+
+  const final = sample(stopAt);
+  const spawned = final.enemies.filter(({ id }) => id >= checkpoint.nextEnemyId);
+  assert.deepEqual([...new Set(spawned.map(({ enemyType }) => enemyType))].sort(), spawnedEnemyTypes);
+  assert.ok(!final.enemies.some(({ id }) => id === shooter.id));
+  assert.equal(final.coins.find(({ id }) => id === shooter.coinId)?.value, seededShooter.scoreValue);
+});
+
+test("canonical v1 accounts for every checkpoint key seen during the golden replays", () => {
+  const allowed = {
+    checkpoint: Object.keys(canonicalV1(new EventGameCore("schema"))),
+    ...CANONICAL_ENTITY_FIELDS,
+  };
+  const seen = Object.fromEntries(Object.keys(allowed).map((section) => [section, new Set()]));
+
+  function collectKeys(core) {
+    const checkpoint = JSON.parse(core.serializeCheckpoint());
+    for (const key of Object.keys(checkpoint)) seen.checkpoint.add(key);
+    for (const section of Object.keys(CANONICAL_ENTITY_FIELDS)) {
+      const value = checkpoint[section];
+      for (const entry of Array.isArray(value) ? value : [value]) {
+        for (const key of Object.keys(entry)) seen[section].add(key);
+      }
+    }
+  }
+
+  for (const { record, stopAt, checkpointAt } of fixtures.values()) {
+    replayEvent(record, { stopAt, checkpointAt, onStep: collectKeys });
+  }
+  for (const [section, keys] of Object.entries(seen)) {
+    const covered = new Set([...allowed[section], ...(EXCLUDED_FIELDS[section] ?? [])]);
+    assert.deepEqual([...keys].filter((key) => !covered.has(key)).sort(), [],
+      `Checkpoint ${section} has fields outside the canonical v1 contract`);
+  }
+});
 
 test("the long replay restores a legacy v1 checkpoint above 2^53 before drawing more random values", () => {
   const { record, expect } = fixtures.get("long-random-state.json");
