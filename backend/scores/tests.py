@@ -47,6 +47,36 @@ class ScoreSubmissionTests(TestCase):
         self.assertEqual((best.score, best.last_played_at), (150, NOW))
         self.assertEqual(ScoreAttempt.objects.get(nickname="Slime").score, 150)
 
+    def test_duplicate_best_score_rows_update_only_the_highest_and_most_recent(self):
+        lower_time = NOW - timedelta(days=1)
+        newer_best_time = NOW - timedelta(days=2)
+        older_best_time = NOW - timedelta(days=3)
+        with patch("django.utils.timezone.now", return_value=lower_time):
+            lower = Score.objects.create(nickname="Slime", score=80)
+        with patch("django.utils.timezone.now", return_value=newer_best_time):
+            newer_best = Score.objects.create(nickname="Slime", score=100)
+        with patch("django.utils.timezone.now", return_value=older_best_time):
+            older_best = Score.objects.create(nickname="Slime", score=100)
+
+        with patch("django.utils.timezone.now", return_value=NOW):
+            response = self.submit_score("Slime", 150)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(), {"nickname": "Slime", "score": 150, "status": "updated"}
+        )
+        self.assertEqual(
+            {
+                row.pk: (row.score, row.last_played_at)
+                for row in Score.objects.filter(nickname="Slime")
+            },
+            {
+                lower.pk: (80, lower_time),
+                newer_best.pk: (150, NOW),
+                older_best.pk: (100, older_best_time),
+            },
+        )
+
     def test_equal_and_lower_scores_keep_best_but_record_attempt_and_activity(self):
         with patch("django.utils.timezone.now", return_value=NOW - timedelta(days=1)):
             best = Score.objects.create(nickname="Slime", score=150)
@@ -92,23 +122,59 @@ class ScoreSubmissionTests(TestCase):
         self.assertEqual(attempt.score, 0)
         self.assertIsNone(attempt.play_seconds)
 
+    def test_negative_score_and_time_are_clamped_to_zero(self):
+        response = self.submit_score("Slime", -5, play_seconds=-1)
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["score"], 0)
+        self.assertEqual(Score.objects.get().score, 0)
+        attempt = ScoreAttempt.objects.get()
+        self.assertEqual((attempt.score, attempt.play_seconds), (0, 0.0))
+
+    def test_omitted_score_and_time_default_to_zero_and_null(self):
+        response = self.client.post(
+            SCORES_URL, {"nickname": "Slime"}, content_type="application/json"
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["score"], 0)
+        self.assertEqual(Score.objects.get().score, 0)
+        attempt = ScoreAttempt.objects.get()
+        self.assertEqual((attempt.score, attempt.play_seconds), (0, None))
+
     def test_blank_and_player_nicknames_get_sequential_auto_names(self):
         response = self.submit_score("", 10)
         self.assertEqual(response.status_code, 201)
         self.assertEqual(response.json()["nickname"], "Player1")
 
         Score.objects.create(nickname="Player9", score=30)
-        Score.objects.create(nickname="Player2", score=20)
+        Score.objects.create(nickname="Player10", score=20)
         Score.objects.create(nickname="Player99suffix", score=90)
+        ScoreAttempt.objects.create(nickname="Player50", score=50)
 
         response = self.submit_score("Player", 10)
         self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.json()["nickname"], "Player10")
+        self.assertEqual(response.json()["nickname"], "Player11")
         self.assertEqual(
             set(ScoreAttempt.objects.values_list("nickname", flat=True)),
-            {"Player1", "Player10"},
+            {"Player1", "Player11", "Player50"},
         )
-        self.assertTrue(Score.objects.filter(nickname="Player10").exists())
+        self.assertTrue(Score.objects.filter(nickname="Player11").exists())
+
+    def test_player_auto_name_matches_exact_case_after_stripping(self):
+        for nickname, expected in ((" Player ", "Player1"), ("player", "player")):
+            with self.subTest(nickname=nickname):
+                response = self.submit_score(nickname, 10)
+
+                self.assertEqual(response.status_code, 201)
+                self.assertEqual(response.json()["nickname"], expected)
+
+        self.assertCountEqual(
+            Score.objects.values_list("nickname", flat=True), ["Player1", "player"]
+        )
+        self.assertCountEqual(
+            ScoreAttempt.objects.values_list("nickname", flat=True), ["Player1", "player"]
+        )
 
     def test_nickname_accepts_minimum_and_maximum_lengths(self):
         for nickname in ("가나", "ab", "가" + "a" * 19, "b" * 32):
@@ -149,15 +215,13 @@ class ScoreLeaderboardTests(TestCase):
         for score in range(11):
             self.create_attempt(f"Slime {score}", score, days_ago=30)
 
-        rows = self.get_leaderboard()
-
-        self.assertEqual(
-            rows,
-            [
-                {"nickname": f"Slime {score}", "score": score, "play_seconds": None}
-                for score in range(10, 0, -1)
-            ],
-        )
+        expected = [
+            {"nickname": f"Slime {score}", "score": score, "play_seconds": None}
+            for score in range(10, 0, -1)
+        ]
+        for params in ({}, {"limit": "abc"}):
+            with self.subTest(**params):
+                self.assertEqual(self.get_leaderboard(**params), expected)
 
     def test_unknown_period_falls_back_to_thirty_days(self):
         self.create_attempt("Outside", 200, days_ago=31)
@@ -165,6 +229,26 @@ class ScoreLeaderboardTests(TestCase):
 
         self.assertEqual(
             self.get_leaderboard(period="unknown"),
+            [{"nickname": "Inside", "score": 100, "play_seconds": None}],
+        )
+
+    def test_seven_day_period_includes_boundary_and_accepts_uppercase(self):
+        self.create_attempt("Outside", 200, days_ago=8)
+        self.create_attempt("Inside", 100, days_ago=7)
+
+        for period in ("7d", "7D"):
+            with self.subTest(period=period):
+                self.assertEqual(
+                    self.get_leaderboard(period=period),
+                    [{"nickname": "Inside", "score": 100, "play_seconds": None}],
+                )
+
+    def test_one_year_period_includes_365_days_and_excludes_366_days(self):
+        self.create_attempt("Outside", 200, days_ago=366)
+        self.create_attempt("Inside", 100, days_ago=365)
+
+        self.assertEqual(
+            self.get_leaderboard(period="1y"),
             [{"nickname": "Inside", "score": 100, "play_seconds": None}],
         )
 
@@ -179,8 +263,8 @@ class ScoreLeaderboardTests(TestCase):
         self.assertEqual([row["score"] for row in rows], list(range(100, 0, -1)))
 
     def test_equal_scores_rank_most_recent_attempt_first(self):
-        self.create_attempt("Earlier", 100, days_ago=2)
         self.create_attempt("Later", 100, days_ago=1)
+        self.create_attempt("Earlier", 100, days_ago=2)
 
         rows = self.get_leaderboard()
 
@@ -188,8 +272,8 @@ class ScoreLeaderboardTests(TestCase):
 
     def test_duplicate_nicknames_keep_the_highest_ranked_attempt(self):
         self.create_attempt("Slime", 120, play_seconds=15.0)
-        self.create_attempt("Slime", 150, days_ago=2, play_seconds=30.0)
         self.create_attempt("Slime", 150, days_ago=1, play_seconds=25.0)
+        self.create_attempt("Slime", 150, days_ago=2, play_seconds=30.0)
         self.create_attempt("Green", 100, play_seconds=20.0)
 
         self.assertEqual(
