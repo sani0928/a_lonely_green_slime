@@ -80,6 +80,69 @@ test("legacy fragments between snapshots unlock one menu each without updating s
   assert.equal(scene.eventChoice.open, null);
 });
 
+test("a hidden v4 pickup after a cancelled-out heal opens once and waits for a second input", t => {
+  const { socket, menus } = fixture(t);
+  const core = new EventGameCore("hidden-fragment-293", null, 4);
+  core.player.hp = core.player.maxHp - 1;
+  Object.assign(core.cells, { activeCount: 1, angle: 0, rotationSpeed: 0 });
+  core.pendingChoice = ["cell_count", "attack", "hp"];
+  core.nextItemKillThreshold = 1;
+  const { x, y } = core.player;
+  core.spawnEnemy();
+  Object.assign(core.enemies[0], { x: x + 12, y, hp: 1, maxHp: 1, speed: 0, aggro: true });
+  core.cellProjectiles = [{ id: 1, x: x + 20, y, homing: false, returning: true, targetId: null, chainCount: 0 }];
+  const first = core.snapshot();
+  socket.receive("ready", first);
+  menus[0].pick("hp");
+  socket.receive("state", first);
+  assert.equal(menus.length, 1);
+  assert.ok(core.choose("hp"));
+  core.tick();
+  const second = core.snapshot();
+  assert.equal(second.player.hp, first.player.hp);
+  assert.deepEqual(second.items, []);
+  assert.deepEqual(second.pendingChoice, first.pendingChoice);
+  assert.equal(second.kills, 1);
+  assert.equal(second.nextItemKillThreshold, 25);
+  socket.receive("state", second);
+  assert.equal(menus.length, 2);
+  socket.receive("state", second);
+  socket.receive("state", { ...first, pendingChoice: null });
+  assert.equal(menus[1].closed, false);
+  menus[0].pick("hp");
+  assert.deepEqual(socket.sent, [{ type: "choice", choice: "hp" }]);
+  menus[1].pick("attack");
+  socket.receive("state", first);
+  socket.receive("state", second);
+  menus[1].pick("attack");
+  assert.ok(core.choose("attack"));
+  socket.receive("state", core.snapshot());
+  socket.receive("state", second);
+  assert.equal(menus.length, 2);
+  assert.deepEqual(socket.sent.map(m => m.choice), ["hp", "attack"]);
+});
+
+test("legacy kill thresholds do not imply a pickup at the cap or while a drop stays on the map", t => {
+  const { socket, menus, core } = fixture(t);
+  core.pendingChoice = ["hp", "attack", "cell_count"];
+  const first = core.snapshot();
+  socket.receive("ready", first);
+  menus[0].pick("hp");
+  const items = [];
+  for (let step = 1; step <= 4; step++) {
+    if (step <= 3) items.push({ id: step, kind: "fragment", x: 10, y: 10 });
+    const snapshot = { ...first, elapsed: step, kills: 20 + 24 * (step - 1),
+      nextItemKillThreshold: 20 + 24 * step, items };
+    socket.receive("state", snapshot);
+    socket.receive("state", snapshot);
+    assert.equal(menus.length, 1);
+  }
+  // One of the fragments that appeared after the send was subsequently consumed.
+  socket.receive("state", { ...first, elapsed: 5, kills: 92, nextItemKillThreshold: 116, items: items.slice(1) });
+  assert.equal(menus.length, 2);
+  assert.equal(socket.sent.length, 1);
+});
+
 test("legacy disabled stats follow the snapshot and another fragment can mask a heal", t => {
   const { socket, menus, core } = fixture(t);
   core.cells.activeCount = core.balance.CELL_MAX_COUNT;

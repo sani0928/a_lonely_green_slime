@@ -1,3 +1,4 @@
+import { BALANCE } from "../core/balance.js";
 import { upgradeChoices } from "../core/upgradeRules.js";
 import { t } from "../i18n.js";
 
@@ -13,14 +14,22 @@ function optionsFor(state) {
     typeof option.disabled === "boolean");
 }
 
-// Legacy snapshots may never show a null between two pickups. An upgrade
-// or consumption of another fragment proves the previous choice cleared.
+// Compare adjacent legacy snapshots: the server can resolve one choice and
+// open the next without ever broadcasting null. Damage can also hide a heal.
 function advanced(before, state, choice) {
-  return (choice === "cell_count" && state.cells.activeCount > before.cells.activeCount) ||
-    (choice === "attack" && state.attackUpgradeCount > before.attackUpgradeCount) ||
-    (choice === "hp" && state.player.hp > before.player.hp) ||
-    before.items?.some(item => item.kind === "fragment" &&
-      state.items?.every(current => current.id !== item.id));
+  if (choice === "cell_count" && state.cells.activeCount > before.cells.activeCount) return true;
+  if (choice === "attack" && state.attackUpgradeCount > before.attackUpgradeCount) return true;
+  if (choice === "hp" && state.player.hp > before.player.hp) return true;
+  if (!before.items || !state.items) return false;
+  const prior = before.items.filter(item => item.kind === "fragment");
+  const current = state.items.filter(item => item.kind === "fragment");
+  if (prior.some(item => !current.some(next => next.id === item.id))) return true;
+
+  // v4 advances the threshold even on a failed drop at the cap. Below
+  // the cap a drop is guaranteed, so an unchanged count means a pickup.
+  return prior.length < BALANCE.modes.regular.maxActiveFragments &&
+    current.length === prior.length && state.kills > before.kills &&
+    state.nextItemKillThreshold > before.nextItemKillThreshold;
 }
 
 // One instance per ready socket. Only snapshots update player stats.
@@ -51,16 +60,21 @@ export class EventChoice {
   }
 
   sync(state) {
-    this.state = state;
+    const previous = this.state;
     const pending = state.pendingChoice;
     const legacy = Array.isArray(pending);
+    // A paused legacy choice can clear without advancing time, but another
+    // fragment cannot be picked up until the next tick on this connection.
+    if (previous && (state.elapsed < previous.elapsed ||
+      (legacy && !previous.pendingChoice && state.elapsed === previous.elapsed))) return;
+    this.state = state;
     const id = legacy ? null : pending?.choiceId;
     if (!pending || state.finished || (!legacy && (id == null || this.resolved.has(id)))) {
       this.clear();
       return;
     }
     if (this.sent) {
-      if (this.sent.id === id && (!legacy || !advanced(this.sent.before, state, this.sent.choice))) return;
+      if (this.sent.id === id && (!legacy || !advanced(previous, state, this.sent.choice))) return;
       this.sent = null;
     }
     const options = optionsFor(state);
@@ -79,7 +93,7 @@ export class EventChoice {
       this.open = null;
       const { scene, socket } = this;
       if (scene.leaving || !scene.acceptsInput || scene.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
-      this.sent = { id, choice: selected.id, before: this.state };
+      this.sent = { id, choice: selected.id };
       const message = { type: "choice", choice: selected.id };
       if (!legacy) message.choiceId = id;
       socket.send(JSON.stringify(message));
