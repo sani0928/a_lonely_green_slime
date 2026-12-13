@@ -4,6 +4,8 @@ from decimal import Decimal, ROUND_CEILING
 from django.conf import settings
 from django.db.models import Case, Q, Value, When
 
+from playlogs.validation import mismatch_evidence, playlog_reason
+
 from .models import ScoreRun
 
 
@@ -39,7 +41,10 @@ def decision_fields(submission, now):
         )
         latest_start = now - timedelta(microseconds=int(required_us))
         rules.append((Q(issued_at__gt=latest_start), rejected, "time_exceeds_wall_clock"))
-        if submission["base_score"] > score_cap(seconds):
+        reason = playlog_reason(submission["playlog"], seconds)
+        if reason:
+            verdict = ScoreRun.Status.FLAGGED
+        elif submission["base_score"] > score_cap(seconds):
             verdict, reason = ScoreRun.Status.FLAGGED, "score_above_cap"
         else:
             verdict, reason = ScoreRun.Status.ACCEPTED, ""
@@ -75,7 +80,10 @@ def decision_evidence(run, submission):
             elapsed_seconds=(run.decided_at - run.issued_at).total_seconds(),
             tolerance_seconds=settings.SCORE_CLOCK_TOLERANCE_SEC,
         )
-    elif run.reason_code == "score_above_cap":
+    elif run.reason_code == "playlog_mismatch":
+        evidence.update(mismatch_evidence(submission["playlog"]))
+    # A single reason code must not hide a simultaneous score-cap violation.
+    if run.status == ScoreRun.Status.FLAGGED and submission["base_score"] > score_cap(seconds):
         evidence.update(
             base_allowance=settings.SCORE_BASE_ALLOWANCE,
             max_per_second=settings.SCORE_MAX_PER_SECOND,

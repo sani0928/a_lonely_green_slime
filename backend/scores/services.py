@@ -15,6 +15,7 @@ from django.utils import timezone
 
 from players.models import Player
 from playlogs.models import PlayLog
+from playlogs.validation import InvalidPlayLog, normalize_playlog
 
 from .models import Score, ScoreAttempt, ScoreRun
 from .validation import decision_evidence, decision_fields
@@ -65,9 +66,7 @@ def parse_submission(body, run_id):
     if _version_parts(client_version) is None:
         raise InvalidSubmission()
 
-    # The PR 3a digest covers only the score submission fields. Keep this projection
-    # stable for receipts issued before playlog data becomes part of the submission.
-    return {
+    submission = {
         "run_id": str(run_id),
         "score": score,
         "base_score": base_score,
@@ -75,6 +74,9 @@ def parse_submission(body, run_id):
         "play_seconds": float(play_seconds) or 0.0,
         "client_version": client_version,
     }
+    if "playlog" in payload:
+        submission["playlog"] = payload["playlog"]
+    return submission
 
 
 def update_player_best(player, score, played_at):
@@ -101,9 +103,12 @@ class SubmissionResult:
     replayed: bool = False
 
 
-def _replay_or_conflict(run, digest):
-    if run.request_digest != digest:
-        return SubmissionResult(409, {"code": "run_already_submitted"})
+def _digest(fields):
+    encoded = json.dumps(fields, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _replay(run):
     return SubmissionResult(
         run.receipt_status, {**run.receipt_body, "run_status": run.status}, replayed=True
     )
@@ -111,9 +116,24 @@ def _replay_or_conflict(run, digest):
 
 @transaction.atomic
 def submit_score_run(run_id, player, submission) -> SubmissionResult:
-    encoded = json.dumps(submission, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    digest = sha256(encoded.encode("utf-8")).hexdigest()
     owned_run = ScoreRun.objects.filter(pk=run_id, player=player)
+    score_fields = {k: v for k, v in submission.items() if k != "playlog"}
+    try:
+        log = normalize_playlog(submission["playlog"]) if "playlog" in submission else None
+    except InvalidPlayLog:
+        # A pre-PR 4 receipt may have ignored even a malformed log. This path
+        # is read-only, so it never upgrades a SQLite read lock to a writer.
+        prior = owned_run.exclude(status=ScoreRun.Status.ISSUED).filter(
+            request_digest=_digest(score_fields)
+        ).first()
+        if prior:
+            return _replay(prior)
+        raise InvalidSubmission() from None
+
+    # Include null for an absent log so new missing-log receipts can never
+    # be mistaken for a score-only digest when the client later adds a log.
+    submission = {**score_fields, "playlog": log}
+    digest = _digest(submission)
     minimum = _version_parts(settings.SCORES_MIN_CLIENT_VERSION)
 
     # Make the claim the first SQL statement. Two deferred SQLite transactions
@@ -134,7 +154,9 @@ def submit_score_run(run_id, player, submission) -> SubmissionResult:
     if not consumed:
         # Only a new submission needs the current minimum version.
         if run.status != ScoreRun.Status.ISSUED:
-            return _replay_or_conflict(run, digest)
+            if run.request_digest == digest or run.request_digest == _digest(score_fields):
+                return _replay(run)
+            return SubmissionResult(409, {"code": "run_already_submitted"})
         if minimum is None:
             raise ImproperlyConfigured("SCORES_MIN_CLIENT_VERSION must be a dotted numeric version.")
         return SubmissionResult(400, {"code": "client_outdated"})
@@ -161,6 +183,18 @@ def submit_score_run(run_id, player, submission) -> SubmissionResult:
             score=submission["score"],
             play_seconds=submission["play_seconds"],
         )
+        if log is not None:
+            PlayLog.objects.create(
+                player=player,
+                score_run=run,
+                anonymous_id=f"player:{player.pk}",
+                run_id=f"srun:{run.pk}",
+                play_seconds=submission["play_seconds"],
+                final_score=submission["score"],
+                is_clear=submission["is_clear"],
+                ended_at=now,
+                **log,
+            )
         if run.status == ScoreRun.Status.FLAGGED:
             receipt["code"] = run.reason_code
             receipt_status = 200
