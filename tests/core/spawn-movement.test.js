@@ -7,7 +7,7 @@ import { createSim } from "../../src/core/sim/index.js";
 import { spawnPosition } from "../../src/core/sim/spawn.js";
 import { separationSums } from "../../src/core/sim/separation.js";
 
-const options = { seed: "s4a", mode: "event" };
+const options = { seed: "s4a", mode: "event", engineVersion: 2 };
 function atTick(tick, overrides = {}) {
   const saved = createSim(options).serialize();
   return createSim({ ...options, restored: { ...saved, tick, elapsed: tick / 20, ...overrides } });

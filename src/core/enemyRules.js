@@ -13,7 +13,7 @@ export function createEnemy(state, random, position, difficultyFactor, balance =
   const tier = pickTier(random, state.killCount, balance);
   const names = tuning.typesByTier[tier];
   const picked = names[Math.floor(random() * names.length)];
-  const modern = state.engineVersion === 2;
+  const modern = state.engineVersion >= 2;
   const type = modern && shooterDue(state, balance) ? "shooter" : picked;
   const config = balance.ENEMY_TYPES[type] || {};
   const progress = Math.min(1, elapsedOf(state) / balance.CLEAR_TIME_SEC);
@@ -39,7 +39,7 @@ export function createEnemy(state, random, position, difficultyFactor, balance =
     roamAngle: isShooter ? null : random() * Math.PI * 2,
     aggro: false,
     baseAggroRadius: isShooter ? null : tuning.aggroRadius + Math.floor(random() * (tuning.aggroVariance * 2 + 1)) - tuning.aggroVariance,
-    knockbackUntil: 0,
+    ...(state.engineVersion === 3 ? { knockbackUntilTick: 0 } : { knockbackUntil: 0 }),
   });
 }
 
@@ -56,7 +56,6 @@ export function applyEnemyDamage(state, enemy, damage) {
   enemy.hp -= Math.max(1, Math.round(damage));
   if (enemy.hp > 0) return false;
   state.killCount += 1;
-  state.score += enemy.scoreValue;
   return true;
 }
 
@@ -96,7 +95,7 @@ function sequentialSeparation(enemy, enemies, radius) {
 export function moveEnemies(state, dt, phase, random, balance = BALANCE) {
   const { enemies: tuning, shooter, modes: { event } } = balance;
   const enemies = state.enemies;
-  const modern = state.engineVersion === 2;
+  const modern = state.engineVersion >= 2;
   const sums = modern ? separationSums(enemies, balance) : null;
   const moves = modern ? [] : null;
   const speedFactor = modern ? 1 : enemySpeedFactorAt(state.elapsed, balance);
@@ -106,7 +105,10 @@ export function moveEnemies(state, dt, phase, random, balance = BALANCE) {
 
   for (let index = 0; index < enemies.length; index++) {
     const enemy = enemies[index];
-    if (elapsed < (enemy.knockbackUntil || 0)) {
+    const pushed = state.engineVersion === 3
+      ? state.gameTick <= enemy.knockbackUntilTick
+      : elapsed < (enemy.knockbackUntil || 0);
+    if (pushed) {
       const dx = (enemy.knockbackX || 0) * tuning.knockbackSpeed * dt;
       const dy = (enemy.knockbackY || 0) * tuning.knockbackSpeed * dt;
       if (modern) moves.push({ dx, dy });

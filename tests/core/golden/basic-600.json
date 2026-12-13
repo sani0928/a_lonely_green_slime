@@ -17,5 +17,10 @@
     "commands": []
   },
   "hash": "b0d4696f36f7d8c55e86a4a48b3cdb8bbb78efc1f0df87bfce8476f325de0876",
-  "traceHash": "c9be991f952e9ceb5176ecbfa756e4a925329c94c8059ebfb131b1d0f6550a10"
+  "traceHash": "c9be991f952e9ceb5176ecbfa756e4a925329c94c8059ebfb131b1d0f6550a10",
+  "s4b": {
+    "seed": "s4b-basic-600-5",
+    "hash": "5442564d82432c8a46b05e6067f765d4a9499e09cdbe29005c18a1fc91f347a3",
+    "traceHash": "e036e4ccdaff3bdcc3ce8289d7699662af1af38b74299264d5130ee2c90c3707"
+  }
 }

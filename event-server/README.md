@@ -18,6 +18,34 @@ Configure `EVENT_GAME_WS_URL` on Django with this service's `wss://` URL, and co
 
 ## Checkpoint rollout and rollback
 
+### S4b combat and rewards
+
+Deploy the reader only after S4a v3 writes have been verified in that
+environment. Keep `EVENT_CHECKPOINT_WRITE_V2=1` and
+`EVENT_CHECKPOINT_WRITE_V3=1`. Leave `EVENT_CHECKPOINT_WRITE_V4` unset or
+set to `0` for the read-first release. This keeps new games on S4a rules
+and writes v3. The reader accepts v1 through v4. The earlier pins below
+still apply when a prerequisite flag is off.
+
+Use an empty disposable Redis for `EVENT_TEST_REDIS_URL` and run
+`node --test` from `event-server` with no skipped tests. Verify the v3
+reader against the frozen S4a codec, v3 and v4 reconnects, the first
+expired coin tick after rollback, and preservation of unreadable originals.
+Run `npm test` at the root to check both S4a and S4b golden traces.
+
+Only a separately approved write release enables
+`EVENT_CHECKPOINT_WRITE_V4=1`. Follow [D4](../docs/design/common_engine.md#d4-규칙-변경-배포-절차)
+for forward compatibility approval or stop admission, wait for ticket
+expiry and verify the drain before switching. Engine 3 uses the existing
+balance values. A v3 upgrade retains the shooter schedule, starts each
+existing coin's lifetime at the restore tick, and clears legacy knockback.
+Older runs also undergo the S4a migration. Native v4 stores coin
+`spawnTick` and enemy `knockbackUntilTick`. Neither timer is reset on resume.
+
+**After any v4 write, the rollback floor is S4b read-first.** Turning off
+v4 writes keeps existing v4 games on S4b rules and v4 persistence.
+S4a cannot read these checkpoints and would archive the runs.
+
 ### S4a spawn and movement
 
 S4a reads v1, v2 and v3. The new rules require v3 to persist the shooter schedule.
@@ -206,7 +234,7 @@ and keys that disappeared between SCAN and GET from compressed checkpoints.
 
 | Exit | Meaning |
 | --- | --- |
-| 0 | No v1 found and all remaining keys classified (including v2 and v3) |
+| 0 | No v1 found and all remaining keys classified (including v2, v3 and v4) |
 | 2 | v1 checkpoints remain |
 | 1 | Unknown version, invalid data, configuration error or incomplete scan. Investigate and repeat |
 

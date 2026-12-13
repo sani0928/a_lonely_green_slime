@@ -14,6 +14,7 @@ import { EventGameCore } from "./game-core.js";
 import { persistGame, restoreCheckpoint } from "./checkpoint-store.js";
 import { createResultStore, runKey } from "./result-store.js";
 import { readCheckpoint as readS3a, S3A_BALANCE_HASH } from "./s3a-reader.fixture.js";
+import { readCheckpoint as readS4a, S4A_BALANCE_HASH } from "./s4a-reader.fixture.js";
 import { PreviousReader as V1OnlyReader } from "./v1-reader.fixture.js";
 
 const redisUrl = process.env.EVENT_TEST_REDIS_URL;
@@ -272,7 +273,10 @@ for (const [seedVersion, writerVersion, savedVersion] of [
   [2, 2, 2],
   [2, 3, 3],
   [3, 3, 3],
-  [3, 2, 3], // The read-first release must keep writing v3 for an existing v3 run.
+  [3, 2, 3],
+  [3, 4, 4],
+  [4, 4, 4],
+  [4, 3, 4], // The read-first release keeps the rules of an existing v4 run.
 ]) {
   test(`v${seedVersion} recovery with v${writerVersion} writer keeps coin values, the latest release and two-tick snapshots`, {
     skip: redisUrl ? false : "Set EVENT_TEST_REDIS_URL to a test Redis database",
@@ -300,7 +304,8 @@ for (const [seedVersion, writerVersion, savedVersion] of [
     server = await startServer(t, {
       ...process.env, PORT: "0", EVENT_REDIS_URL: redisUrl, EVENT_ALLOWED_ORIGIN: "",
       EVENT_FINALIZE_URL: "http://127.0.0.1:1/", EVENT_INTERNAL_SECRET: "integration-key",
-      EVENT_CHECKPOINT_WRITE_V2: "1", EVENT_CHECKPOINT_WRITE_V3: writerVersion === 3 ? "1" : "0",
+      EVENT_CHECKPOINT_WRITE_V2: "1", EVENT_CHECKPOINT_WRITE_V3: writerVersion >= 3 ? "1" : "0",
+      EVENT_CHECKPOINT_WRITE_V4: writerVersion === 4 ? "1" : "0",
     });
     await redis.set("event:ticket:" + ticket, JSON.stringify({ run_id: runId, seed: core.seed, resume: true }), { EX: 60 });
     socket = new WebSocket("ws://127.0.0.1:" + server.port);
@@ -315,7 +320,8 @@ for (const [seedVersion, writerVersion, savedVersion] of [
     const ready = JSON.parse(raw);
     assert.equal(ready.type, "ready");
     assert.equal(ready.last_input_sequence, 41);
-    assert.deepEqual(ready.state.coins, core.coins);
+    const visibleCoins = core.coins.map(({ id, x, y, value }) => ({ id, x, y, value }));
+    assert.deepEqual(ready.state.coins, visibleCoins);
     for (const [sequence, right] of [[42, true], [43, false], [42, true]]) {
       socket.send(JSON.stringify({ type: "input", sequence, keys: { right } }));
     }
@@ -326,13 +332,40 @@ for (const [seedVersion, writerVersion, savedVersion] of [
     const state = JSON.parse(gunzipSync(Buffer.from(saved.stateGzip, "base64")));
     assert.equal(state.version, savedVersion);
     assert.equal(state.inputMask, 0);
-    assert.deepEqual(state.coins, core.coins);
+    assert.deepEqual(state.coins, savedVersion === 4
+      ? visibleCoins.map(coin => ({ ...coin, spawnTick: 0 })) : visibleCoins);
     for (let i = 1; i < states.length; i++) {
       assert.equal(Math.round((states[i].elapsed - states[i - 1].elapsed) * 1000), 100);
-      assert.deepEqual(states[i].coins, core.coins);
+      assert.deepEqual(states[i].coins, visibleCoins);
       assert.equal(states[i].score, 0);
     }
   });
+}
+
+async function verifyRestarts(t, redis, runId, core, writers) {
+  const key = runKey(runId);
+  const expected = JSON.parse(core.serializeCheckpoint());
+  let saved = JSON.parse(await redis.get(key));
+  assert.deepEqual(JSON.parse(gunzipSync(Buffer.from(saved.stateGzip, "base64"))), expected);
+  for (const flags of writers) {
+    const server = await startServer(t, {
+      ...process.env, PORT: "0", EVENT_REDIS_URL: redisUrl,
+      EVENT_FINALIZE_URL: "http://127.0.0.1:1/", EVENT_INTERNAL_SECRET: "integration-key",
+      EVENT_CHECKPOINT_WRITE_V2: "1", ...flags,
+    });
+    const previous = saved;
+    saved = await waitFor(async () => {
+      const envelope = JSON.parse(await redis.get(key));
+      return envelope?.savedAt > previous.savedAt && envelope;
+    });
+    await server.stop();
+    assert.equal(saved.seed, core.seed);
+    assert.equal(saved.lastInputSequence, 43);
+    assert.deepEqual(JSON.parse(gunzipSync(Buffer.from(saved.stateGzip, "base64"))), expected);
+  }
+  for (const hash of ["event:finalize:pending", "event:finalize:failed"]) {
+    assert.equal(await redis.hExists(hash, runId), 0);
+  }
 }
 
 test("native v3 survives writer restart and read-first rollback through the next shooter spawn", {
@@ -343,9 +376,7 @@ test("native v3 survives writer restart and read-first rollback through the next
   await redis.connect();
   const runId = randomUUID();
   const key = runKey(runId);
-  let server;
   t.after(async () => {
-    await server?.stop();
     await redis.del(key);
     await redis.hDel("event:finalize:failed", runId);
     await redis.close();
@@ -368,24 +399,10 @@ test("native v3 survives writer restart and read-first rollback through the next
     pauseUsed: false, reconnectUntil: 0,
   }, 3);
 
-  let saved = JSON.parse(await redis.get(key));
-  assert.deepEqual(JSON.parse(gunzipSync(Buffer.from(saved.stateGzip, "base64"))), expected);
-  for (const flag of ["1", "0"]) {
-    server = await startServer(t, {
-      ...process.env, PORT: "0", EVENT_REDIS_URL: redisUrl,
-      EVENT_FINALIZE_URL: "http://127.0.0.1:1/", EVENT_INTERNAL_SECRET: "integration-key",
-      EVENT_CHECKPOINT_WRITE_V2: "1", EVENT_CHECKPOINT_WRITE_V3: flag,
-    });
-    const previous = saved;
-    saved = await waitFor(async () => {
-      const envelope = JSON.parse(await redis.get(key));
-      return envelope?.savedAt > previous.savedAt && envelope;
-    });
-    await server.stop();
-    assert.equal(saved.seed, core.seed);
-    assert.equal(saved.lastInputSequence, 43);
-    assert.deepEqual(JSON.parse(gunzipSync(Buffer.from(saved.stateGzip, "base64"))), expected);
-  }
+  await verifyRestarts(t, redis, runId, core, [
+    { EVENT_CHECKPOINT_WRITE_V3: "1", EVENT_CHECKPOINT_WRITE_V4: "0" },
+    { EVENT_CHECKPOINT_WRITE_V3: "0", EVENT_CHECKPOINT_WRITE_V4: "0" },
+  ]);
 
   const { core: restored } = await restoreCheckpoint(redis, createResultStore(redis, {}),
     { run_id: runId, resume: true }, true, { writeVersion: 2 });
@@ -396,9 +413,42 @@ test("native v3 survives writer restart and read-first rollback through the next
   }
   assert.ok(restored.nextShooterSpawnTick > expected.nextShooterSpawnTick);
   assert.ok(restored.enemies.some(enemy => enemy.enemyType === "shooter"));
-  for (const hash of ["event:finalize:pending", "event:finalize:failed"]) {
-    assert.equal(await redis.hExists(hash, runId), 0);
-  }
+});
+
+test("v4 coin lifetime survives restart and read-first rollback without a free pickup", {
+  skip: redisUrl ? false : "Set EVENT_TEST_REDIS_URL to a test Redis database",
+  timeout: 25_000,
+}, async (t) => {
+  const redis = createClient({ url: redisUrl });
+  await redis.connect();
+  const runId = randomUUID();
+  const key = runKey(runId);
+  t.after(async () => {
+    await redis.del(key);
+    await redis.hDel("event:finalize:failed", runId);
+    await redis.close();
+  });
+
+  const initial = new EventGameCore("coin-expiry", null, 4);
+  initial.spawnCoin(100, 100, 50);
+  const state = { ...initial.serialize(), tick: 599, elapsed: 599 / 20 };
+  const core = new EventGameCore(initial.seed, state, 4);
+  await persistGame(redis, {
+    core, runId, lastInputSequence: 43, checkpointRevision: 0,
+    startedAt: Date.now() - 29_950, pauseUsed: false, reconnectUntil: 0,
+  }, 4);
+
+  await verifyRestarts(t, redis, runId, core, [
+    { EVENT_CHECKPOINT_WRITE_V3: "1", EVENT_CHECKPOINT_WRITE_V4: "1" },
+    { EVENT_CHECKPOINT_WRITE_V3: "1", EVENT_CHECKPOINT_WRITE_V4: "0" },
+  ]);
+  const { core: resumed } = await restoreCheckpoint(redis, createResultStore(redis, {}),
+    { run_id: runId, resume: true }, true, { writeVersion: 3 });
+  Object.assign(resumed.player, { x: resumed.coins[0].x, y: resumed.coins[0].y });
+  resumed.tick();
+  assert.equal(resumed.stepTick, 600);
+  assert.deepEqual(resumed.coins, []);
+  assert.equal(resumed.score, 0);
 });
 
 test("default writer upgrades recoverable v1, preserves sparse originals and restarts on v2", {
@@ -462,6 +512,7 @@ test("default writer upgrades recoverable v1, preserves sparse originals and res
   };
   delete env.EVENT_CHECKPOINT_WRITE_V2;
   delete env.EVENT_CHECKPOINT_WRITE_V3;
+  delete env.EVENT_CHECKPOINT_WRITE_V4;
   async function readAfter(savedAt) {
     const envelope = await waitFor(async () => {
       const saved = JSON.parse(await redis.get(runKey(valid)));
@@ -501,7 +552,7 @@ test("default writer upgrades recoverable v1, preserves sparse originals and res
   assert.deepEqual(JSON.parse(await redis.hGet("event:finalize:failed", sparse)), failed);
 });
 
-test("Redis checkpoints round trip v1 through v3 and preserve unreadable originals on rollback", {
+test("Redis checkpoints round trip v1 through v4 and preserve unreadable originals on rollback", {
   skip: redisUrl ? false : "Set EVENT_TEST_REDIS_URL to a test Redis database",
   timeout: 15_000,
 }, async (t) => {
@@ -523,6 +574,7 @@ test("Redis checkpoints round trip v1 through v3 and preserve unreadable origina
     const core = new EventGameCore("checkpoint-redis", null, version);
     core.setInput({ down: true, right: true });
     for (let i = 0; i < 150; i++) core.tick();
+    core.spawnCoin(100, 200, 50);
     const game = {
       runId, core, lastInputSequence: 84, checkpointRevision: 0,
       startedAt: Date.now(), pauseUsed: false, reconnectUntil: 0,
@@ -555,7 +607,11 @@ test("Redis checkpoints round trip v1 through v3 and preserve unreadable origina
     constructor(seed, state) { readS3a(state, S3A_BALANCE_HASH); }
   }
 
-  for (const version of [1, 2, 3]) {
+  class S4aReader {
+    constructor(seed, state) { readS4a(state, S4A_BALANCE_HASH); }
+  }
+
+  for (const version of [1, 2, 3, 4]) {
     const { runId, core, raw, state } = await save(version);
     const ticket = { run_id: runId, resume: true };
     const { core: restored } = await restoreCheckpoint(redis, results, ticket, true);
@@ -563,6 +619,16 @@ test("Redis checkpoints round trip v1 through v3 and preserve unreadable origina
     assert.deepEqual(JSON.parse(restored.serializeCheckpoint(version)), state);
     restored.tick();
     assert.deepEqual(restored.canonical(), core.canonical());
+    if (version === 4) {
+      await assertArchived(runId, raw, S4aReader, /Unsupported event checkpoint version: 4/);
+      continue;
+    }
+    assert.equal(readS4a(state, S4A_BALANCE_HASH).state.tick, 150);
+    const { core: upgraded } = await restoreCheckpoint(redis, results, ticket, true, { writeVersion: 4 });
+    assert.equal(upgraded.serialize().version, 4);
+    assert.equal(upgraded.nextShooterSpawnTick, state.nextShooterSpawnTick ?? null);
+    assert.deepEqual(upgraded.coins, state.coins.map(coin => ({ ...coin, spawnTick: 150 })));
+    assert.equal(await redis.get(runKey(runId)), raw);
     if (version === 3) {
       assert.ok(state.nextShooterSpawnTick > state.tick);
       await assertArchived(runId, raw, S3bReader, /Unsupported event checkpoint version: 3/);
@@ -600,6 +666,20 @@ test("Redis checkpoints round trip v1 through v3 and preserve unreadable origina
     assert.equal(JSON.parse(await redis.hGet("event:finalize:failed", runId)).checkpoint, raw);
   }
 
+  for (const corrupt of [
+    state => { delete state.coins[0].spawnTick; },
+    state => { state.coins[0].spawnTick = state.tick + 1; },
+    state => { delete state.enemies[0].knockbackUntilTick; },
+    state => { state.enemies[0].knockbackUntilTick = 0.5; },
+  ]) {
+    const { runId, envelope, state } = await save(4);
+    corrupt(state);
+    envelope.stateGzip = gzipSync(JSON.stringify(state)).toString("base64");
+    const raw = JSON.stringify(envelope);
+    await redis.set(runKey(runId), raw);
+    await assertArchived(runId, raw, EventGameCore, /Invalid event checkpoint (coins|enemies)/);
+  }
+
   for (const invalid of [{ engineVersion: 2 }, { balanceHash: "unknown" }]) {
     const { runId, envelope, state } = await save(2);
     envelope.stateGzip = gzipSync(JSON.stringify({ ...state, ...invalid })).toString("base64");
@@ -635,7 +715,8 @@ test("read-only checkpoint scan distinguishes v1 from reservations, snapshots an
   await add(JSON.stringify({ state: core.snapshot() }));
   await add(encode(core.serializeCheckpoint(1)), "event:ticket:");
   await add(encode(new EventGameCore("inventory", null, 3).serializeCheckpoint()));
-  const initial = { v1: 0, v2: 1, v3: 1, legacy: 1, reservations: 1, invalid: 0, unknown: 0, disappeared: 0 };
+  await add(encode(new EventGameCore("inventory", null, 4).serializeCheckpoint()));
+  const initial = { v1: 0, v2: 1, v3: 1, v4: 1, legacy: 1, reservations: 1, invalid: 0, unknown: 0, disappeared: 0 };
   assert.deepEqual(JSON.parse((await scan()).stdout), initial);
   await add(encode(core.serializeCheckpoint(1)));
   await assert.rejects(scan(), error => {

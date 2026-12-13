@@ -139,5 +139,10 @@
     }
   },
   "hash": "96b636c7aba5190df8c2c4049b1f318983d277982dd3dcf1f12919b0ebcf0c1c",
-  "traceHash": "76c94f36319e4d81154385670f123f0a51b943d5a17092fa57a18b77bf81c768"
+  "traceHash": "76c94f36319e4d81154385670f123f0a51b943d5a17092fa57a18b77bf81c768",
+  "s4b": {
+    "seed": "s1-mixed-combat",
+    "hash": "679baafd55b870721a7105adcc98265e45951d90b405b373e4e6052bc0a9c289",
+    "traceHash": "b050d45cad14babe1dcec56f59af13cd4bf156c8a7166c04f3f2f22ebf3d7d51"
+  }
 }

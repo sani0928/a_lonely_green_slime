@@ -4,8 +4,8 @@ import test from "node:test";
 
 import { EventGameCore } from "../../event-server/game-core.js";
 import { ENEMY_TYPES } from "../../src/config/constants.js";
-import { CANONICAL_ENTITY_FIELDS, EXCLUDED_FIELDS, canonicalV1, canonicalV2, hashCanonicalV1 } from "./canonical.js";
-import { replayEvent, replayGolden } from "./replayHarness.js";
+import { CANONICAL_ENTITY_FIELDS, CANONICAL_V3_FIELDS, EXCLUDED_FIELDS, canonicalV1, canonicalV2, canonicalV3, hashCanonicalV1 } from "./canonical.js";
+import { replayEvent, replayGolden, s4bFixture } from "./replayHarness.js";
 
 const directory = new URL("./golden/", import.meta.url);
 const fixtures = new Map(readdirSync(directory).filter((name) => name.endsWith(".json")).sort().map((name) => [
@@ -13,12 +13,23 @@ const fixtures = new Map(readdirSync(directory).filter((name) => name.endsWith("
 ]));
 
 for (const [name, fixture] of fixtures) {
+  test(`S4b canonical v3 golden ${name}`, () => {
+    const { hash, traceHash } = replayGolden(s4bFixture(fixture));
+    assert.equal(hash, fixture.s4b.hash);
+    assert.equal(traceHash, fixture.s4b.traceHash);
+  });
   test(`event golden ${name}`, () => {
     const { hash, traceHash } = replayGolden(fixture);
     assert.equal(hash, fixture.hash, `Canonical v2 hash for ${name}`);
     assert.equal(traceHash, fixture.traceHash, `Canonical v2 trace hash for ${name}`);
   });
 }
+
+test("the original S4a basic seed dies at 511 under S4b", () => {
+  const { record } = fixtures.get("basic-600.json");
+  const { core } = replayEvent({ ...record, engineVersion: 3 }, { stopAt: 511 });
+  assert.equal(core.endReason, "dead");
+});
 
 test("original S3 seeds still reach 600 in S3 but die earlier under S4a", () => {
   for (const [name, seed, deathTick] of [
@@ -82,17 +93,17 @@ test("separation golden includes the old two-cell gap at x=63 and x=128", () => 
   assert.equal(left.y, right.y);
 });
 
-test("canonical v2 accounts for every checkpoint key seen during the golden replays", () => {
+function checkGoldenFields(project, fields, version, fixtureFor) {
   const allowed = {
-    checkpoint: Object.keys(canonicalV2(new EventGameCore("schema", null, 3))),
-    ...CANONICAL_ENTITY_FIELDS,
+    checkpoint: Object.keys(project(new EventGameCore("schema", null, version))),
+    ...fields,
   };
   const seen = Object.fromEntries(Object.keys(allowed).map((section) => [section, new Set()]));
 
   function collectKeys(core) {
     const checkpoint = JSON.parse(core.serializeCheckpoint());
     for (const key of Object.keys(checkpoint)) seen.checkpoint.add(key);
-    for (const section of Object.keys(CANONICAL_ENTITY_FIELDS)) {
+    for (const section of Object.keys(fields)) {
       const value = checkpoint[section];
       for (const entry of Array.isArray(value) ? value : [value]) {
         for (const key of Object.keys(entry)) seen[section].add(key);
@@ -100,14 +111,20 @@ test("canonical v2 accounts for every checkpoint key seen during the golden repl
     }
   }
 
-  for (const { record, stopAt, checkpointAt } of fixtures.values()) {
+  for (const fixture of fixtures.values()) {
+    const { record, stopAt, checkpointAt } = fixtureFor(fixture);
     replayEvent(record, { stopAt, checkpointAt, onStep: collectKeys });
   }
   for (const [section, keys] of Object.entries(seen)) {
     const covered = new Set([...allowed[section], ...(EXCLUDED_FIELDS[section] ?? [])]);
     assert.deepEqual([...keys].filter((key) => !covered.has(key)).sort(), [],
-      `Checkpoint ${section} has fields outside the canonical v2 contract`);
+      `Checkpoint ${section} has fields outside the canonical contract`);
   }
+}
+
+test("canonical v2 and v3 account for every checkpoint key seen during golden replays", () => {
+  checkGoldenFields(canonicalV2, CANONICAL_ENTITY_FIELDS, 3, fixture => fixture);
+  checkGoldenFields(canonicalV3, CANONICAL_V3_FIELDS, 4, s4bFixture);
 });
 
 test("the long replay restores a legacy v1 checkpoint above 2^53 before drawing more random values", () => {

@@ -11,22 +11,28 @@ export const CANONICAL_ENTITY_FIELDS = {
   items: ["id", "kind", "x", "y", "picked"],
 };
 
+export const CANONICAL_V3_FIELDS = {
+  ...CANONICAL_ENTITY_FIELDS,
+  enemies: [...CANONICAL_ENTITY_FIELDS.enemies.filter(field => field !== "knockbackUntil"), "knockbackUntilTick"],
+  coins: [...CANONICAL_ENTITY_FIELDS.coins, "spawnTick"],
+};
+
 function pick(source, fields) {
   return Object.fromEntries(fields.filter((key) => Object.hasOwn(source, key)).map((key) => [key, source[key]]));
 }
 
-export function canonicalV1(core) {
+function project(core, fields) {
   return {
     elapsed: core.elapsed,
     score: core.score,
     kills: core.killCount,
-    player: pick(core.player, CANONICAL_ENTITY_FIELDS.player),
-    cells: pick(core.cells, CANONICAL_ENTITY_FIELDS.cells),
-    enemies: core.enemies.map((enemy) => pick(enemy, CANONICAL_ENTITY_FIELDS.enemies)),
-    enemyProjectiles: core.enemyProjectiles.map((projectile) => pick(projectile, CANONICAL_ENTITY_FIELDS.enemyProjectiles)),
-    cellProjectiles: core.cellProjectiles.map((projectile) => pick(projectile, CANONICAL_ENTITY_FIELDS.cellProjectiles)),
-    coins: core.coins.map((coin) => pick(coin, CANONICAL_ENTITY_FIELDS.coins)),
-    items: core.items.map((item) => pick(item, CANONICAL_ENTITY_FIELDS.items)),
+    player: pick(core.player, fields.player),
+    cells: pick(core.cells, fields.cells),
+    enemies: core.enemies.map((enemy) => pick(enemy, fields.enemies)),
+    enemyProjectiles: core.enemyProjectiles.map((projectile) => pick(projectile, fields.enemyProjectiles)),
+    cellProjectiles: core.cellProjectiles.map((projectile) => pick(projectile, fields.cellProjectiles)),
+    coins: core.coins.map((coin) => pick(coin, fields.coins)),
+    items: core.items.map((item) => pick(item, fields.items)),
     nextEnemyId: core.nextEnemyId,
     nextEntityId: core.nextEntityId,
     nextItemKillThreshold: core.nextItemKillThreshold,
@@ -38,6 +44,14 @@ export function canonicalV1(core) {
   };
 }
 
+export function canonicalV1(core) {
+  return project(core, CANONICAL_ENTITY_FIELDS);
+}
+
 export function canonicalV2(core) {
   return { ...canonicalV1(core), nextShooterSpawnTick: core.nextShooterSpawnTick };
+}
+
+export function canonicalV3(core) {
+  return { ...project(core, CANONICAL_V3_FIELDS), nextShooterSpawnTick: core.nextShooterSpawnTick };
 }

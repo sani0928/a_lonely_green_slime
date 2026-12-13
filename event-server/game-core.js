@@ -5,8 +5,9 @@ import { resultFromSnapshot } from "../src/core/sim/view.js";
 // Keep the existing server API and wire format while sharing the simulation.
 export class EventGameCore extends Simulation {
   constructor(seed, restored = null, writeVersion = 2) {
-    // A resumed v3 run stays v3 even on a read-first rollback.
-    const engineVersion = restored?.version === 3 || writeVersion === 3 ? 2 : 1;
+    // A read-first rollback must keep the rules of runs already on the newer format.
+    const storedVersion = restored?.version === 4 || restored?.version === 3 ? restored.version : 2;
+    const engineVersion = Math.max(storedVersion, writeVersion) - 1;
     super({ seed, mode: "event", restored, engineVersion });
   }
 
@@ -37,7 +38,7 @@ export class EventGameCore extends Simulation {
     return resultFromSnapshot(this.resultState(), this.elapsed);
   }
 
-  serializeCheckpoint(version = this.engineVersion === 1 ? 1 : 3) {
+  serializeCheckpoint(version = this.engineVersion === 1 ? 1 : this.engineVersion + 1) {
     return JSON.stringify(checkpoint(this, version));
   }
 }
