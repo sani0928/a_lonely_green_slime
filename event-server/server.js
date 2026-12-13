@@ -33,8 +33,9 @@ const stateSaveMs = 1000;
 const reconnectMs = 30_000;
 const maxPlayMs = BALANCE.modes.event.maxSeconds * 1000;
 const allowedOrigin = process.env.EVENT_ALLOWED_ORIGIN || "";
-// S3b defaults to v2. Explicitly pin to 0 while a deployment still needs v1.
-const checkpointVersion = (process.env.EVENT_CHECKPOINT_WRITE_V2 ?? "1") === "1" ? 2 : 1;
+// A v1 pin prevents upgrades. Runs already on v3 retain their shooter schedule.
+const checkpointVersion = (process.env.EVENT_CHECKPOINT_WRITE_V2 ?? "1") !== "1" ? 1
+  : process.env.EVENT_CHECKPOINT_WRITE_V3 === "1" ? 3 : 2;
 
 if (!redisUrl || !finalizeUrl || !internalSecret) throw new Error("EVENT_REDIS_URL, EVENT_FINALIZE_URL, and EVENT_INTERNAL_SECRET are required.");
 
