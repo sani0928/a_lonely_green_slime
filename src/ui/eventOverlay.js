@@ -78,7 +78,16 @@ export async function showEventOverlay(scene) {
   };
   el.querySelector(".guide-overlay-backdrop").onclick = close;
   closeBtn.onclick = close;
-  loginBtn.onclick = () => googleEventLogin();
+  loginBtn.onclick = async () => {
+    loginBtn.disabled = true;
+    try {
+      await googleEventLogin();
+    } catch {
+      statusText.textContent = t("event.requestFailed");
+    } finally {
+      loginBtn.disabled = false;
+    }
+  };
   logoutBtn.onclick = async () => {
     logoutBtn.disabled = true;
     try {

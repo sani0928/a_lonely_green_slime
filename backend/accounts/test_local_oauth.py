@@ -12,8 +12,8 @@ HOST = "frontend-develop-9127566e.up.railway.app"
 WEB = f"https://{HOST}"
 LOGIN = "/auth/google/login/"
 CALLBACK = "/auth/google/callback/"
-LOCAL_URI = "http://127.0.0.1:5173" + CALLBACK
-LOCAL = {"HTTP_X_SLIME_LOCAL_OAUTH": "1"}
+ORIGINS = ("http://127.0.0.1:5173", "http://127.0.0.1:5174", "http://localhost:5173", "http://localhost:5174")
+LOCAL = {"HTTP_X_SLIME_LOCAL_OAUTH": ORIGINS[0]}
 
 
 @override_settings(
@@ -30,13 +30,13 @@ class LocalOAuthTests(TestCase):
     def setUp(self):
         self.client = Client(enforce_csrf_checks=True, HTTP_HOST=HOST, HTTP_X_FORWARDED_PROTO="https")
 
-    def start(self, path):
-        response = self.client.get(LOGIN, {"next": path}, **LOCAL)
+    def start(self, path, origin=ORIGINS[0]):
+        response = self.client.get(LOGIN, {"next": path}, HTTP_X_SLIME_LOCAL_OAUTH=origin)
         self.assertEqual(response.status_code, 302)
         self.assertTrue(response.cookies["sessionid"]["secure"])
         self.assertTrue(response.cookies["sessionid"]["httponly"])
         query = parse_qs(urlsplit(response.url).query)
-        self.assertEqual(query["redirect_uri"], [LOCAL_URI])
+        self.assertEqual(query["redirect_uri"], [origin + CALLBACK])
         return query
 
     def post(self, path, token):
@@ -56,7 +56,10 @@ class LocalOAuthTests(TestCase):
         self.assertEqual(self.client.get(LOGIN, HTTP_X_FORWARDED_PROTO="http", **LOCAL).status_code, 400)
         for path in ["//other.test", "/ko/?event_signup=1&next=evil", "http://127.0.0.1:5174/"]:
             self.assertEqual(self.client.get(LOGIN, {"next": path}, **LOCAL).status_code, 400)
-        web = self.client.get(LOGIN, {"next": LOCAL_URI})
+        for origin in ["http://localhost:5175", "http://127.0.0.1:80", "http://localhost.evil.test:5173",
+                       "https://localhost:5173", "//127.0.0.1:5174", "http://localhost:5173/", "1"]:
+            self.assertEqual(self.client.get(LOGIN, HTTP_X_SLIME_LOCAL_OAUTH=origin).status_code, 400)
+        web = self.client.get(LOGIN, {"next": ORIGINS[0] + CALLBACK})
         self.assertEqual(parse_qs(urlsplit(web.url).query)["redirect_uri"], [WEB + CALLBACK])
         self.assertEqual(self.client.session["google_oauth_next"], WEB + "/?event_signup=1")
 
@@ -65,6 +68,8 @@ class LocalOAuthTests(TestCase):
         query = self.start("/?event_signup=1")
         payload = {"state": query["state"][0], "code": "test"}
         self.assertEqual(self.client.get(CALLBACK, payload).status_code, 400)
+        for other_origin in ORIGINS[1:]:
+            self.assertEqual(self.client.get(CALLBACK, payload, HTTP_X_SLIME_LOCAL_OAUTH=other_origin).status_code, 400)
         self.assertEqual(self.client.get(CALLBACK, {**payload, "state": "wrong"}, **LOCAL).status_code, 400)
         other = Client(HTTP_HOST=HOST, HTTP_X_FORWARDED_PROTO="https")
         self.assertEqual(other.get(CALLBACK, payload, **LOCAL).status_code, 400)
@@ -76,22 +81,23 @@ class LocalOAuthTests(TestCase):
     @patch("accounts.views.urlopen")
     def test_signup_then_existing_account_login_and_logout(self, exchange, verify):
         exchange.return_value.read.return_value = b'{"id_token":"test"}'
-        for is_new, path in [(True, "/ko/?event_signup=1"), (False, "/?event_signup=1")]:
-            query = self.start(path)
+        for index, origin in enumerate(ORIGINS):
+            path = "/ko/?event_signup=1" if index % 2 == 0 else "/?event_signup=1"
+            query = self.start(path, origin)
             verify.return_value = {
                 "sub": "synthetic", "email": "user@example.test",
                 "email_verified": True, "nonce": query["nonce"][0],
             }
             payload = {"state": query["state"][0], "code": "test"}
             token = self.csrf()
-            callback = self.client.get(CALLBACK, payload, **LOCAL)
+            callback = self.client.get(CALLBACK, payload, HTTP_X_SLIME_LOCAL_OAUTH=origin)
             self.assertEqual(callback.url, path)
             body = parse_qs(exchange.call_args.args[0].data.decode())
-            self.assertEqual(body["redirect_uri"], [LOCAL_URI])
+            self.assertEqual(body["redirect_uri"], [origin + CALLBACK])
             digest = hashlib.sha256(body["code_verifier"][0].encode()).digest()
             self.assertEqual(base64.urlsafe_b64encode(digest).decode().rstrip("="), query["code_challenge"][0])
-            self.assertEqual(self.client.get(CALLBACK, payload, **LOCAL).status_code, 400)
-            if is_new:
+            self.assertEqual(self.client.get(CALLBACK, payload, HTTP_X_SLIME_LOCAL_OAUTH=origin).status_code, 400)
+            if index == 0:
                 self.assertTrue(self.client.get("/auth/me/").json()["signup_required"])
                 self.assertEqual(self.post("/auth/signup/", token).status_code, 201)
             me = self.client.get("/auth/me/").json()
