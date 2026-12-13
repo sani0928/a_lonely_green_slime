@@ -1,4 +1,4 @@
-import { fetchLeaderboard } from "../api/scoreApi.js";
+import { fetchLeaderboard, playerLabel } from "../api/scoreApi.js";
 import { t } from "../i18n.js";
 import { formatPlaySecondsForLeaderboard } from "../utils/timeFormat.js";
 
@@ -55,7 +55,7 @@ function renderLeaderboardRows(list, items) {
     const playTimeText = formatPlaySecondsForLeaderboard(item.play_seconds);
     const nameText = document.createElement("span");
     nameText.className = "leaderboard-name-text";
-    nameText.textContent = item.nickname || "";
+    nameText.textContent = playerLabel(item);
     name.appendChild(nameText);
     if (playTimeText) {
       const timeText = document.createElement("span");

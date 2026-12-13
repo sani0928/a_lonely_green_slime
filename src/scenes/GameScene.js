@@ -46,11 +46,8 @@ import {
   getFrameIndex,
   getScaleForSize,
 } from "../render/entitySprites.js";
-import {
-  getOrCreateAnonymousId,
-  getNextRunId,
-  submitPlayLog,
-} from "../api/scoreApi.js";
+import { MAX_SNAPSHOTS, playerLabel, ranking } from "../api/scoreApi.js";
+import { getNicknameForSubmit } from "../ui/nicknameOverlay.js";
 import { t } from "../i18n.js";
 import {
   playSceneBgm,
@@ -68,6 +65,26 @@ export default class GameScene extends Phaser.Scene {
 
   preload() {
     preloadGame(this);
+  }
+
+  beginRanking() {
+    if (this.serverControlled) return;
+    const round = ranking.start();
+    this.scoreRound = round;
+    this.scoreName = "";
+    this.events.once("shutdown", () => { this.scoreRound = null; });
+    round.then(({ mode, player }) => {
+      if (round !== this.scoreRound || this.isGameOver) return;
+      if (mode !== "unavailable") {
+        this.scoreName = player ? playerLabel(player) : getNicknameForSubmit();
+        return;
+      }
+      const notice = this.add.text(this.scale.width / 2, 96, t("overlay.unrecorded"), {
+        fontFamily: "Mulmaru", fontSize: "18px", color: "#ffcc80", backgroundColor: "#17231e",
+        padding: { x: 12, y: 8 },
+      }).setOrigin(0.5).setScrollFactor(0).setDepth(10001);
+      this.time.delayedCall(4500, () => notice.destroy());
+    });
   }
 
   create(data = {}) {
@@ -100,10 +117,8 @@ export default class GameScene extends Phaser.Scene {
     this.clearAchievedAtSec = null;
     this.clearAchievedAnnounced = false;
     this.elapsedTime = runState.elapsedTime;
-    this.playLogSent = false;
+    this.beginRanking();
     this.playLogStartedAt = new Date().toISOString();
-    this.playLogAnonymousId = getOrCreateAnonymousId();
-    this.playLogRunId = getNextRunId();
     this.playLogStats = {
       contactHits: 0,
       projectileHits: 0,
@@ -129,6 +144,7 @@ export default class GameScene extends Phaser.Scene {
       }
     };
     this.capturePlaySnapshot = (snapshotSec = this.elapsedTime || 0) => {
+      if (this.playLogSnapshots.length >= MAX_SNAPSHOTS) return;
       const sec = Math.max(0, Math.floor(snapshotSec));
       const minute = Math.floor(sec / 60);
       const equippedBadges =
@@ -854,7 +870,7 @@ export default class GameScene extends Phaser.Scene {
   updateServerPresentation() {}
 
   endGame(isClear = false) {
-    if (this.isGameOver) {
+    if (this.serverControlled || this.isGameOver) {
       return;
     }
     this.isGameOver = true;
@@ -864,24 +880,24 @@ export default class GameScene extends Phaser.Scene {
     const finalScore = clearAchieved ? Math.round(baseScore * BALANCE.clearScoreMultiplier) : baseScore;
     this.score = finalScore;
 
-    if (!this.playLogSent) {
-      this.playLogSent = true;
-      submitPlayLog({
-        anonymous_id: this.playLogAnonymousId,
-        run_id: this.playLogRunId,
+    const result = {
+      nickname: getNicknameForSubmit(),
+      score: finalScore,
+      baseScore,
+      isClear: !!clearAchieved,
+      playSeconds: this.elapsedTime || 0,
+      playlog: {
         started_at: this.playLogStartedAt,
-        ended_at: new Date().toISOString(),
-        play_seconds: Number((this.elapsedTime || 0).toFixed(2)),
         contact_hits: this.playLogStats?.contactHits || 0,
         projectile_hits: this.playLogStats?.projectileHits || 0,
         shooter_contact_hits: this.playLogStats?.shooterContactHits || 0,
         shooter_projectile_hits: this.playLogStats?.shooterProjectileHits || 0,
         kills_total: this.killCount || 0,
-        final_score: finalScore,
-        is_clear: !!clearAchieved,
         snapshots: this.playLogSnapshots || [],
-      }).catch(() => {});
-    }
+      },
+    };
+    // Capture the round before Phaser reuses this scene on restart.
+    const submission = ranking.submit(this.scoreRound, result);
 
     if (this.player) {
       this.player.setVelocity(0, 0);
@@ -900,9 +916,7 @@ export default class GameScene extends Phaser.Scene {
       }
     }
 
-    if (typeof window.showGameOverOverlay === "function") {
-      window.showGameOverOverlay(finalScore, clearAchieved, baseScore, this.elapsedTime || 0);
-    }
+    window.showGameOverOverlay({ ...result, nickname: this.scoreName }, submission);
   }
 }
 

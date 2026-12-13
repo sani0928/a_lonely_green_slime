@@ -1,12 +1,12 @@
 /** 메인메뉴에서 사용하는 닉네임 입력 오버레이 */
 import { t } from "../i18n.js";
+import { playerLabel, ranking } from "../api/scoreApi.js";
 
 const STORAGE_KEY = "A_lonely_green_slime_nickname";
 const OVERLAY_ID = "nickname-overlay";
 const WASD_KEYS = new Set(["w", "a", "s", "d"]);
 
 let currentNicknameForSubmit = "";
-let bound = false;
 let boundWASDFix = false;
 
 function getOverlay() {
@@ -104,9 +104,6 @@ export function showNicknameOverlay(scene) {
   if (titleEl) {
     titleEl.textContent = t("overlay.nicknameTitle");
   }
-  if (descEl) {
-    descEl.textContent = t("overlay.nicknameDescription");
-  }
   if (confirmBtn) {
     confirmBtn.textContent = t("overlay.nicknamePlay");
   }
@@ -114,16 +111,35 @@ export function showNicknameOverlay(scene) {
     cancelBtn.textContent = t("overlay.nicknameClose");
   }
 
-  const stored = getStoredNickname();
-  const base = stored && stored.trim() ? stored : "Player";
-  if (input) {
-    input.value = base;
-  }
+  let closed = false;
+  let saving = false;
+  let profile;
+  if (input) input.disabled = true;
+  if (confirmBtn) confirmBtn.disabled = true;
+  if (descEl) descEl.textContent = t("overlay.checkingPlayer");
+  ranking.prepare().then(value => {
+    if (closed) return;
+    profile = value;
+    const player = profile.player;
+    if (descEl) {
+      descEl.textContent = player
+        ? t("overlay.playerDescription", { player: playerLabel(player) })
+        : t(profile.mode === "legacy" ? "overlay.nicknameDescription" : "overlay.unrecorded");
+    }
+    if (confirmBtn) confirmBtn.disabled = false;
+    if (input) {
+      input.disabled = profile.mode === "unavailable";
+      input.value = player?.display_name || getStoredNickname() || "Player";
+      input.focus();
+      input.select();
+    }
+  });
   if (errorEl) {
     errorEl.textContent = "";
   }
 
   function closeOverlay(options = {}) {
+    closed = true;
     const { reenableMenu = true } = options;
     overlay.classList.remove("visible");
     overlay.setAttribute("aria-hidden", "true");
@@ -137,7 +153,8 @@ export function showNicknameOverlay(scene) {
     }
   }
 
-  function handleConfirm() {
+  async function handleConfirm() {
+    if (closed || saving || !profile) return;
     if (!input) {
       currentNicknameForSubmit = "";
       if (scene && scene.sound && scene.sound.play) {
@@ -154,7 +171,8 @@ export function showNicknameOverlay(scene) {
       return;
     }
     const raw = input.value || "";
-    const result = validateNickname(raw);
+    const result = profile.mode === "legacy" ? validateNickname(raw)
+      : { ok: true, nickname: raw.trim() || "Player" };
     if (!result.ok) {
       if (errorEl) {
         errorEl.textContent = t(result.errorKey);
@@ -172,11 +190,33 @@ export function showNicknameOverlay(scene) {
       return;
     }
 
-    currentNicknameForSubmit = result.nickname;
+    if (profile.mode === "player") {
+      saving = true;
+      input.disabled = true;
+      if (confirmBtn) confirmBtn.disabled = true;
+      try {
+        await ranking.rename(profile, result.nickname);
+      } catch (error) {
+        if (closed) return;
+        if (error.status === 400 || error.status === 429) {
+          if (errorEl) errorEl.textContent = t(error.status === 429
+            ? "overlay.renameLimited" : "overlay.invalidName");
+          saving = false;
+          input.disabled = false;
+          if (confirmBtn) confirmBtn.disabled = false;
+          input.focus();
+          return;
+        }
+        // A lost credential never authorizes a replacement identity for this game.
+        profile.mode = "unavailable";
+        profile.error = error;
+      }
+      if (closed) return;
+    }
+    // Keep a tagged Player label out of legacy writes after a flag change.
+    currentNicknameForSubmit = profile.mode === "legacy" ? result.nickname : "";
     if (currentNicknameForSubmit) {
       setStoredNickname(currentNicknameForSubmit);
-    } else {
-      // 닉네임 미설정: 저장된 값은 유지하되, 이번 판은 PlayerN 자동 부여만 사용
     }
 
     if (scene && scene.sound && scene.sound.play) {
@@ -268,8 +308,4 @@ export function showNicknameOverlay(scene) {
 
   overlay.classList.add("visible");
   overlay.setAttribute("aria-hidden", "false");
-  if (input) {
-    input.focus();
-    input.select();
-  }
 }

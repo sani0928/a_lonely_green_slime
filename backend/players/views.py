@@ -44,7 +44,10 @@ INVISIBLE_NAME_CHARACTERS = frozenset("\u115f\u1160\u3164\uffa0\u2800")
 @require_safe
 @ensure_csrf_cookie
 def csrf_token(request):
-    return JsonResponse({"csrf_token": get_token(request)})
+    return JsonResponse({
+        "csrf_token": get_token(request),
+        "scores_new_path_enabled": settings.SCORES_NEW_PATH_ENABLED,
+    })
 
 
 def csrf_failure(request, reason=""):

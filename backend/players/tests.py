@@ -85,6 +85,9 @@ class PlayerApiTests(TestCase):
         self.assertEqual(cookie["domain"], "")
         self.assertTrue(cookie["secure"])
         self.assertNotEqual(self.csrf_token, cookie.value)
+        self.assertIs(response.json()["scores_new_path_enabled"], True)
+        with self.settings(SCORES_NEW_PATH_ENABLED=False):
+            self.assertIs(self.browser.get(CSRF_URL, secure=True).json()["scores_new_path_enabled"], False)
 
     @override_settings(SCORES_NEW_PATH_ENABLED=False)
     def test_issuance_is_404_when_disabled_even_without_csrf_token(self):
