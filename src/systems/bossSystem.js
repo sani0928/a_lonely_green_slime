@@ -32,46 +32,34 @@ import { hasBadge, modifyKillScore } from "./badgeSystem.js";
 import { returnBulletToCell } from "./cellSystem.js";
 import { applyPlayerDamage } from "./playerSystem.js";
 import { spawnHealthPotion, spawnPachinkoTicket } from "./upgradeSystem.js";
+import { BALANCE } from "../core/balance.js";
 import { randomFrom, randomInt } from "../core/random.js";
 import { bossHpAt, bossRewardAt, bossScalingStep } from "../core/bossRules.js";
+
+const { modes: { regular }, damage: hitTuning } = BALANCE;
+const { boss: tuning, badges, pickups } = regular;
 
 const BOSS_TYPES = [
   {
     id: "boss1",
     row: 0,
-    scale: 1.1,
-    speedMin: 52,
-    speedMax: 66,
+    ...tuning.types.boss1,
     tint: 0xff5252,
   },
   {
     id: "boss2",
     row: 1,
-    scale: 1.06,
-    speedMin: 45,
-    speedMax: 58,
+    ...tuning.types.boss2,
     tint: 0x8bc34a,
   },
   {
     id: "boss3",
     row: 2,
-    scale: 1.0,
-    speedMin: 50,
-    speedMax: 62,
+    ...tuning.types.boss3,
     tint: 0xba68c8,
   },
 ];
 
-const BOSS_PATTERN_POOL = [
-  { id: "charge", cooldown: 5.0 },
-  { id: "bomb", cooldown: 6.0 },
-  { id: "needle", cooldown: 5.5 },
-  { id: "center_blast", cooldown: 7.0 },
-];
-const NEEDLE_BULLET_DIRECTIONS = 16;
-const BOMB_RADIUS = 78;
-const CENTER_BLAST_RADIUS = 350;
-const CENTER_BLAST_WINDUP_SEC = 3.0;
 
 function getBossFrame(row, dirIndex) {
   return row * 8 + Phaser.Math.Clamp(dirIndex | 0, 0, 7);
@@ -117,7 +105,7 @@ function getBossDistanceToPlayer(boss, player) {
 function isBossVisibleToPlayerCamera(scene, boss) {
   const view = scene?.cameras?.main?.worldView;
   if (!view || !boss) return true;
-  const margin = 96;
+  const margin = tuning.worldMargin;
   return (
     boss.x >= view.left - margin &&
     boss.x <= view.right + margin &&
@@ -127,9 +115,9 @@ function isBossVisibleToPlayerCamera(scene, boss) {
 }
 
 function getBossPatternCooldown(scene, boss, player) {
-  const baseCooldown = boss.getData("lastPatternCooldown") || 5.5;
+  const baseCooldown = boss.getData("lastPatternCooldown") || tuning.fallbackCooldown;
   const scaledCooldown = baseCooldown * getBossPatternCooldownMultiplier(boss);
-  const closeDistance = Math.max(1, BOSS_CLOSE_PATTERN_DISTANCE || 220);
+  const closeDistance = Math.max(1, BOSS_CLOSE_PATTERN_DISTANCE);
   const isClose = getBossDistanceToPlayer(boss, player) <= closeDistance;
   if (!isClose) return scaledCooldown;
   return scaledCooldown * (BOSS_CLOSE_PATTERN_COOLDOWN_MULTIPLIER || 0.5);
@@ -143,15 +131,15 @@ function scheduleNextBossPattern(scene, boss, player) {
 
 function clampToWorld(scene, x, y) {
   return {
-    x: Phaser.Math.Clamp(x, 80, (scene.worldWidth || 3200) - 80),
-    y: Phaser.Math.Clamp(y, 80, (scene.worldHeight || 3200) - 80),
+    x: Phaser.Math.Clamp(x, tuning.hazardWorldMargin, (scene.worldWidth || BALANCE.WORLD_WIDTH) - tuning.hazardWorldMargin),
+    y: Phaser.Math.Clamp(y, tuning.hazardWorldMargin, (scene.worldHeight || BALANCE.WORLD_HEIGHT) - tuning.hazardWorldMargin),
   };
 }
 
 function getBossSpawnPosition(scene) {
   const cam = scene.cameras.main;
   const view = cam.worldView;
-  const margin = 180;
+  const margin = tuning.spawnMargin;
   const side = randomInt(scene, 0, 3);
   let x;
   let y;
@@ -323,7 +311,7 @@ function startChargePattern(scene, boss) {
   const angle = Phaser.Math.Angle.Between(boss.x, boss.y, player.x, player.y);
   const dirX = Math.cos(angle);
   const dirY = Math.sin(angle);
-  const range = 720;
+  const range = tuning.charge.range;
   const warning = createWarningGraphics(scene);
   drawPixelLineWarning(warning, boss.x, boss.y, dirX, dirY, range);
   scene.tweens.add({
@@ -344,7 +332,7 @@ function startChargePattern(scene, boss) {
 
   const now = scene.elapsedTime || 0;
   boss.setData("bossState", "charge_windup");
-  boss.setData("stateUntil", now + 0.8);
+  boss.setData("stateUntil", now + tuning.charge.windup);
   boss.setData("chargeDirX", dirX);
   boss.setData("chargeDirY", dirY);
   boss.setData("chargeRange", range);
@@ -356,16 +344,16 @@ function startBombPattern(scene, boss) {
   if (!player) return;
 
   const now = scene.elapsedTime || 0;
-  const count = randomInt(scene, 3, 5);
+  const count = randomInt(scene, tuning.bomb.countMin, tuning.bomb.countMax);
   for (let i = 0; i < count; i += 1) {
     const angle = randomFrom(scene)() * Math.PI * 2;
-    const dist = randomInt(scene, 70, 230);
+    const dist = randomInt(scene, tuning.bomb.distanceMin, tuning.bomb.distanceMax);
     const pos = clampToWorld(
       scene,
       player.x + Math.cos(angle) * dist,
       player.y + Math.sin(angle) * dist
     );
-    const radius = BOMB_RADIUS;
+    const radius = tuning.bomb.radius;
     const warning = createWarningGraphics(scene);
     drawPixelCircleWarning(warning, pos.x, pos.y, radius);
     scene.tweens.add({
@@ -380,19 +368,19 @@ function startBombPattern(scene, boss) {
       x: pos.x,
       y: pos.y,
       radius,
-      triggerAt: now + 1.1,
+      triggerAt: now + tuning.bomb.fuse,
       warning,
     });
   }
 
   boss.setData("bossState", "pattern_lock");
-  boss.setData("stateUntil", now + 0.7);
+  boss.setData("stateUntil", now + tuning.bomb.lock);
 }
 
 function startNeedlePattern(scene, boss) {
   const now = scene.elapsedTime || 0;
   boss.setData("bossState", "needle_windup");
-  boss.setData("stateUntil", now + 0.7);
+  boss.setData("stateUntil", now + tuning.needle.windup);
 
   scene.tweens.add({
     targets: boss,
@@ -405,7 +393,7 @@ function startNeedlePattern(scene, boss) {
 
 function startCenterBlastPattern(scene, boss) {
   const now = scene.elapsedTime || 0;
-  const radius = CENTER_BLAST_RADIUS;
+  const radius = tuning.centerBlast.radius;
   const warning = createWarningGraphics(scene);
   drawPixelCircleWarning(warning, boss.x, boss.y, radius);
 
@@ -430,32 +418,32 @@ function startCenterBlastPattern(scene, boss) {
     x: boss.x,
     y: boss.y,
     radius,
-    triggerAt: now + CENTER_BLAST_WINDUP_SEC,
+    triggerAt: now + tuning.centerBlast.windup,
     warning,
     ownerBoss: boss,
   });
 
   boss.setData("bossState", "pattern_lock");
-  boss.setData("stateUntil", now + CENTER_BLAST_WINDUP_SEC);
+  boss.setData("stateUntil", now + tuning.centerBlast.windup);
 }
 
 function fireNeedlePattern(scene, boss) {
   if (!scene.bossProjectiles) return;
 
-  const speed = 260;
-  for (let i = 0; i < NEEDLE_BULLET_DIRECTIONS; i += 1) {
-    const angle = -Math.PI / 2 + i * (Math.PI * 2 / NEEDLE_BULLET_DIRECTIONS);
+  const speed = tuning.needle.speed;
+  for (let i = 0; i < tuning.needle.directions; i += 1) {
+    const angle = -Math.PI / 2 + i * (Math.PI * 2 / tuning.needle.directions);
     const proj = scene.bossProjectiles.create(boss.x, boss.y, "bullet");
     if (!proj || !proj.body) continue;
     proj.setActive(true);
     proj.setVisible(true);
     proj.body.setAllowGravity(false);
-    proj.setScale(2.2);
-    proj.setCircle(8);
+    proj.setScale(tuning.needle.scale);
+    proj.setCircle(tuning.needle.radius);
     proj.setTint(0xff3366);
     proj.setDepth(35);
     proj.setData("sourceBoss", boss);
-    proj.setData("expireAt", (scene.elapsedTime || 0) + 3);
+    proj.setData("expireAt", (scene.elapsedTime || 0) + tuning.needle.lifetime);
     proj.setVelocity(Math.cos(angle) * speed, Math.sin(angle) * speed);
   }
 }
@@ -472,7 +460,7 @@ function killEnemyByBossAttack(scene, enemy, x = null, y = null) {
 }
 
 function startBossPattern(scene, boss) {
-  const pattern = BOSS_PATTERN_POOL[randomInt(scene, 0, BOSS_PATTERN_POOL.length - 1)];
+  const pattern = tuning.patterns[randomInt(scene, 0, tuning.patterns.length - 1)];
   boss.setData("lastPatternCooldown", pattern.cooldown);
 
   if (pattern.id === "charge") {
@@ -575,8 +563,8 @@ function updateOneBoss(scene, boss, dt) {
       }
       boss.setData("chargeWarning", null);
       boss.setData("bossState", "charging");
-      const chargeRange = boss.getData("chargeRange") || 720;
-      const chargeSpeed = 520;
+      const chargeRange = boss.getData("chargeRange") || tuning.charge.range;
+      const chargeSpeed = tuning.charge.speed;
       boss.setData("stateUntil", now + chargeRange / chargeSpeed);
       const dirX = boss.getData("chargeDirX") || 0;
       const dirY = boss.getData("chargeDirY") || 0;
@@ -589,7 +577,7 @@ function updateOneBoss(scene, boss, dt) {
   if (state === "charging") {
     const dirX = boss.getData("chargeDirX") || 0;
     const dirY = boss.getData("chargeDirY") || 0;
-    boss.setVelocity(dirX * 520, dirY * 520);
+    boss.setVelocity(dirX * tuning.charge.speed, dirY * tuning.charge.speed);
     if (now >= stateUntil) {
       boss.setData("bossState", "idle");
       scheduleNextBossPattern(scene, boss, player);
@@ -630,7 +618,7 @@ function updateOneBoss(scene, boss, dt) {
   }
 
   const angle = Phaser.Math.Angle.Between(boss.x, boss.y, player.x, player.y);
-  const speed = boss.getData("speed") || 52;
+  const speed = boss.getData("speed") || tuning.fallbackSpeed;
   const vx = Math.cos(angle) * speed;
   const vy = Math.sin(angle) * speed;
   boss.setVelocity(vx, vy);
@@ -664,22 +652,22 @@ function spawnBoss(scene) {
   boss.setData("rewardValue", getBossReward(spawnOrdinal));
   boss.setData("speed", randomInt(scene, bossType.speedMin, bossType.speedMax));
   boss.setData("bossState", "idle");
-  boss.setData("nextPatternAt", (scene.elapsedTime || 0) + 2.0);
+  boss.setData("nextPatternAt", (scene.elapsedTime || 0) + tuning.initialPatternDelay);
   boss.setData("dirIndex", 4);
 
   if (textureKey === "bosses") {
     boss.setFrame(getBossFrame(bossType.row, 4));
     boss.setScale(bossType.scale);
     if (boss.body.setCircle) {
-      const radius = 34;
+      const radius = tuning.pixelHitRadius;
       const offset = 64 - radius;
       boss.body.setCircle(radius, offset, offset);
     }
   } else {
     boss.setTint(bossType.tint);
-    boss.setScale(2.4);
+    boss.setScale(tuning.fallbackScale);
     if (boss.body.setCircle) {
-      boss.body.setCircle(28);
+      boss.body.setCircle(tuning.fallbackHitRadius);
     }
   }
 
@@ -788,10 +776,10 @@ export function onBulletHitBoss(scene, bullet, boss) {
   if (now < nextDamageAt) return;
   boss.setData("nextCellDamageAt", now + BOSS_CELL_HIT_COOLDOWN_SEC);
 
-  let damage = Math.max(1, Math.round((scene.playerAttackPower || 1) * (0.8 + randomFrom(scene)() * 0.4)));
-  const isCritical = hasBadge(scene, "critical") && randomFrom(scene)() < 0.2;
-  if (isCritical) damage *= 2;
-  if (hasBadge(scene, "boss_hunter")) damage *= 2;
+  let damage = Math.max(1, Math.round((scene.playerAttackPower || 1) * (hitTuning.varianceStart + randomFrom(scene)() * hitTuning.varianceRange)));
+  const isCritical = hasBadge(scene, "critical") && randomFrom(scene)() < hitTuning.criticalChance;
+  if (isCritical) damage *= hitTuning.criticalMultiplier;
+  if (hasBadge(scene, "boss_hunter")) damage *= badges.bossDamageMultiplier;
   damage = Math.max(1, Math.round(damage * getBossDamageTakenMultiplier(boss)));
 
   const currentHp = boss.getData("hp") ?? boss.getData("maxHp") ?? 1;
@@ -836,9 +824,9 @@ export function onBulletHitBoss(scene, bullet, boss) {
   }
 
   let reward = boss.getData("rewardValue") || BOSS_REWARD_BASE;
-  if (hasBadge(scene, "a_rich_boss")) reward *= 3;
+  if (hasBadge(scene, "a_rich_boss")) reward *= badges.bossRewardMultiplier;
   const coinCount = Phaser.Math.Clamp(
-    BOSS_COIN_MIN + (boss.getData("spawnOrdinal") || 1) * 4,
+    BOSS_COIN_MIN + (boss.getData("spawnOrdinal") || 1) * tuning.rewardCoinsPerSpawn,
     BOSS_COIN_MIN,
     BOSS_COIN_MAX
   );
@@ -847,16 +835,16 @@ export function onBulletHitBoss(scene, bullet, boss) {
     spawnPachinkoTicket(scene, boss.x, boss.y, {
       burst: true,
       angle: randomFrom(scene)() * Math.PI * 2,
-      speed: randomInt(scene, 170, 270),
-      stopAfter: 0.45,
+      speed: randomInt(scene, tuning.ticketSpeedMin, tuning.ticketSpeedMax),
+      stopAfter: pickups.burstSeconds,
     });
   }
   if (randomFrom(scene)() < (BOSS_HEALTH_POTION_DROP_CHANCE || 0)) {
     spawnHealthPotion(scene, boss.x, boss.y, {
       burst: true,
       angle: randomFrom(scene)() * Math.PI * 2,
-      speed: randomInt(scene, 150, 240),
-      stopAfter: 0.45,
+      speed: randomInt(scene, pickups.potionSpeedMin, pickups.potionSpeedMax),
+      stopAfter: pickups.burstSeconds,
     });
   }
   destroyBossAttachedObjects(scene, boss);
@@ -870,7 +858,7 @@ export function spawnBossCoinBurst(scene, x, y, totalValue, coinCount) {
 
   for (let i = 0; i < count; i += 1) {
     const angle = randomFrom(scene)() * Math.PI * 2;
-    const dist = randomInt(scene, 8, 42);
+    const dist = randomInt(scene, tuning.coinDistanceMin, tuning.coinDistanceMax);
     const spawnX = x + Math.cos(angle) * dist;
     const spawnY = y + Math.sin(angle) * dist;
     let coin;
@@ -897,7 +885,7 @@ export function spawnBossCoinBurst(scene, x, y, totalValue, coinCount) {
         typeof frameIndex === "number"
           ? scene.coins.create(spawnX, spawnY, "coins", frameIndex)
           : scene.coins.create(spawnX, spawnY, "coins");
-      if (coin && coin.setScale) coin.setScale(0.5);
+      if (coin && coin.setScale) coin.setScale(pickups.coinPixelScale);
     } else {
       coin = scene.coins.create(spawnX, spawnY, "coin");
     }
@@ -909,17 +897,17 @@ export function spawnBossCoinBurst(scene, x, y, totalValue, coinCount) {
     coin.body.setAllowGravity(false);
     if (coin.body.setCircle) {
       if (canUsePixelCoins && coin.texture && coin.texture.key === "coins") {
-        const radius = 42;
+        const radius = pickups.coinPixelRadius;
         const offset = 64 - radius;
         coin.body.setCircle(radius, offset, offset);
       } else {
-        coin.body.setCircle(14);
+        coin.body.setCircle(pickups.coinFallbackRadius);
       }
     }
     coin.setData("coinValue", baseValue);
     coin.setData("spawnTime", scene.elapsedTime || 0);
-    coin.setData("burstStopAt", (scene.elapsedTime || 0) + 0.45);
-    const speed = randomInt(scene, 140, 300);
+    coin.setData("burstStopAt", (scene.elapsedTime || 0) + pickups.burstSeconds);
+    const speed = randomInt(scene, tuning.coinSpeedMin, tuning.coinSpeedMax);
     coin.setVelocity(Math.cos(angle) * speed, Math.sin(angle) * speed);
   }
 }

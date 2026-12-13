@@ -31,17 +31,14 @@ import {
   getFrameIndex,
   getScaleForSize,
 } from "../render/entitySprites.js";
+import { BALANCE } from "../core/balance.js";
 import { randomFrom, randomInt } from "../core/random.js";
 
-const TIER_TO_TYPES = {
-  weak: ["runner", "mite"],
-  mid: ["grunt", "soldier"],
-  strong: ["brute", "titan"],
-};
+const { enemies: tuning, shooter, modes: { regular } } = BALANCE;
 
 function getShooterTimeProgress(scene) {
   const elapsed = Math.max(0, scene?.elapsedTime ?? 0);
-  const horizon = Math.max(1, CLEAR_TIME_SEC || 900);
+  const horizon = Math.max(1, CLEAR_TIME_SEC);
   return Phaser.Math.Clamp(elapsed / horizon, 0, 1);
 }
 
@@ -53,7 +50,7 @@ function getEndlessMinutes(scene) {
 
 function getBossRepelVelocity(scene, enemy) {
   if (!scene?.bosses || !enemy) return { x: 0, y: 0 };
-  const radius = Math.max(1, BOSS_REPEL_RADIUS || 220);
+  const radius = Math.max(1, BOSS_REPEL_RADIUS);
   const radiusSq = radius * radius;
   const maxSpeed = Math.max(0, BOSS_REPEL_PUSH_SPEED || 0);
   if (maxSpeed <= 0) return { x: 0, y: 0 };
@@ -80,7 +77,7 @@ function getBossRepelVelocity(scene, enemy) {
 
 function pickEnemyType(scene) {
   const tier = pickEnemyTier(scene);
-  const pool = TIER_TO_TYPES[tier] || TIER_TO_TYPES.mid || ["grunt"];
+  const pool = tuning.typesByTier[tier] || TIER_TO_TYPES.mid || ["grunt"];
   if (!pool.length) {
     return "grunt";
   }
@@ -102,7 +99,7 @@ function countEnemiesOfType(scene, type) {
 
 function getShooterCap(scene) {
   const elapsed = Math.max(0, scene?.elapsedTime ?? 0);
-  const step = Math.max(1, SHOOTER_CAP_STEP_SEC || 300);
+  const step = Math.max(1, SHOOTER_CAP_STEP_SEC);
   return 1 + Math.floor(elapsed / step);
 }
 
@@ -111,11 +108,11 @@ function pickSpawnType(scene) {
   const shootersNow = countEnemiesOfType(scene, "shooter");
   const now = scene.elapsedTime || 0;
   const maxShooters = getShooterCap(scene);
-  const endlessIntervalStartSec = 20 * 60;
+  const endlessIntervalStartSec = regular.shooterEndlessSpawnStart;
   const spawnIntervalSec =
     now >= endlessIntervalStartSec
-      ? ENDLESS_SHOOTER_INTERVAL_SEC || 8
-      : SHOOTER_SPAWN_INTERVAL_SEC || 10;
+      ? ENDLESS_SHOOTER_INTERVAL_SEC
+      : SHOOTER_SPAWN_INTERVAL_SEC;
 
   let enemyType = pickEnemyType(scene);
   if (shootersNow >= maxShooters) {
@@ -137,22 +134,22 @@ function pickSpawnType(scene) {
   return "shooter";
 }
 
-// Enemy visual tint and scale by type.
+// Enemy visual tint by type.
 const ENEMY_TYPE_VISUALS = {
-  runner: { tint: 0x4fc3f7, scale: 0.9 },
-  mite: { tint: 0x26a69a, scale: 0.75 },
-  grunt: { tint: 0xef5350, scale: 0.95 },
-  soldier: { tint: 0xff9800, scale: 1.0 },
-  shooter: { tint: 0xff9800, scale: 1.0 },
-  brute: { tint: 0xab47bc, scale: 1.08 },
-  titan: { tint: 0x5e35b1, scale: 1.2 },
+  runner: { tint: 0x4fc3f7 },
+  mite: { tint: 0x26a69a },
+  grunt: { tint: 0xef5350 },
+  soldier: { tint: 0xff9800 },
+  shooter: { tint: 0xff9800 },
+  brute: { tint: 0xab47bc },
+  titan: { tint: 0x5e35b1 },
 };
 
 function applyTierVisuals(enemy, type) {
   const vis = ENEMY_TYPE_VISUALS[type];
   if (vis) {
     enemy.setTint(vis.tint);
-    enemy.setScale(vis.scale);
+    enemy.setScale(regular.fallbackEnemyScales[type]);
   } else {
     enemy.setTint(0xef5350);
     enemy.setScale(1.0);
@@ -169,8 +166,8 @@ function fireRangedShot(scene, enemy, player) {
   proj.setActive(true);
   proj.setVisible(true);
   proj.body.setAllowGravity(false);
-  proj.setScale(1.35);
-  proj.setCircle(5);
+  proj.setScale(regular.shooterProjectileScale);
+  proj.setCircle(shooter.projectileRadius);
   // Shooter projectile tint.
   proj.setTint(0xf5dc46);
 
@@ -181,15 +178,14 @@ function fireRangedShot(scene, enemy, player) {
 
   // Use elapsedTime-based expiry so pause does not consume projectile lifetime.
   if (proj.setData && typeof scene.elapsedTime === "number") {
-    const lifeSec = 2.6;
-    proj.setData("expireAt", scene.elapsedTime + lifeSec);
+    proj.setData("expireAt", scene.elapsedTime + shooter.projectileLifetime);
   }
 
   const angle = Phaser.Math.Angle.Between(enemy.x, enemy.y, player.x, player.y);
   const progress = getShooterTimeProgress(scene);
   const endlessMinutes = getEndlessMinutes(scene);
-  const endlessBonus = Math.min(40, endlessMinutes * 4);
-  const speed = 220 + (500 - 220) * progress + endlessBonus;
+  const endlessBonus = Math.min(shooter.endlessProjectileBonusCap, endlessMinutes * shooter.endlessProjectileBonusPerMinute);
+  const speed = shooter.projectileSpeedStart + (shooter.projectileSpeedEnd - shooter.projectileSpeedStart) * progress + endlessBonus;
   const vx = Math.cos(angle) * speed;
   const vy = Math.sin(angle) * speed;
   proj.setVelocity(vx, vy);
@@ -199,26 +195,26 @@ function initializeEnemyStats(scene, enemy, type, difficulty) {
   const cfg = ENEMY_TYPES[type] || {};
   const baseHpFromType = cfg.baseHp ?? ENEMY_BASE_HP;
   const elapsed = Math.max(0, scene?.elapsedTime ?? 0);
-  const earlyProgress = Phaser.Math.Clamp(elapsed / (CLEAR_TIME_SEC || 900), 0, 1);
-  const hpFactor = Phaser.Math.Linear(0.62, 0.82, earlyProgress);
-  const endlessHpBonus = Math.floor(getEndlessMinutes(scene) / 5) * 3;
+  const earlyProgress = Phaser.Math.Clamp(elapsed / (CLEAR_TIME_SEC), 0, 1);
+  const hpFactor = Phaser.Math.Linear(tuning.hpScaleStart, tuning.hpScaleEnd, earlyProgress);
+  const endlessHpBonus = Math.floor(getEndlessMinutes(scene) / regular.enemyHpBonusMinutes) * regular.enemyHpBonus;
   const rawHp =
     baseHpFromType +
     ENEMY_HP_PER_DIFFICULTY * hpFactor * (Math.max(difficulty, 1) - 1) +
     endlessHpBonus;
-  const hp = Math.max(10, Math.round(rawHp));
+  const hp = Math.max(tuning.minHp, Math.round(rawHp));
 
   enemy.setData("type", type);
   enemy.setData("maxHp", hp);
   enemy.setData("hp", hp);
-  enemy.setData("scoreValue", cfg.score ?? 10);
+  enemy.setData("scoreValue", cfg.score ?? tuning.fallbackScore);
 }
 
 /** Cull enemies far away from player so off-screen buildup does not block spawning. */
 export function cullDistantEnemies(scene) {
   const player = scene.player;
   if (!player || !scene.enemies) return;
-  const limitSq = (ENEMY_CULL_DISTANCE || 1400) ** 2;
+  const limitSq = ENEMY_CULL_DISTANCE ** 2;
   const toCull = [];
   scene.enemies.children.iterate((enemy) => {
     if (!enemy || !enemy.active) return;
@@ -319,11 +315,7 @@ export function spawnEnemy(scene) {
       enemy.setScale(baseScale);
       if (enemy.body && enemy.body.setCircle) {
         const radius =
-          mapping.size === "small"
-            ? 12
-            : mapping.size === "large"
-            ? 20
-            : 14;
+          regular.enemyHitRadii[mapping.size] ?? regular.enemyHitRadii.medium;
         const offset = 64 - radius;
         enemy.body.setCircle(radius, offset, offset);
       }
@@ -335,13 +327,13 @@ export function spawnEnemy(scene) {
     let behavior;
     if (enemyType === "shooter") {
       behavior = "shooter_behavior";
-      enemy.setData("nextShotAt", (scene.elapsedTime || 0) + 1.4);
+      enemy.setData("nextShotAt", (scene.elapsedTime || 0) + shooter.initialShotDelay);
       // Random preferred orbit angle to reduce shooter clustering.
       enemy.setData("preferredAngle", randomFrom(scene)() * Math.PI * 2);
     } else {
       behavior = "monsters_behavior";
-      const baseAggro = 260;
-      const variance = 40;
+      const baseAggro = tuning.aggroRadius;
+      const variance = tuning.aggroVariance;
       const aggroRadiusBase = baseAggro + randomInt(scene, -variance, variance);
       const aggroRadiusMul = PHASE_AGGRO_RADIUS_MULTIPLIER[phase] ?? 1;
       enemy.setData("monsters_behaviorRoamAngle", randomFrom(scene)() * Math.PI * 2);
@@ -397,10 +389,10 @@ export function moveEnemiesTowardsPlayer(scene, builtOrGrid = null) {
   const aggroRadiusMul = PHASE_AGGRO_RADIUS_MULTIPLIER[phase] ?? 1;
   const chaseSpeedMul = PHASE_AGGRO_CHASE_SPEED_MULTIPLIER[phase] ?? 1;
   const endlessMinutes = getEndlessMinutes(scene);
-  const endlessChaseBonus = Phaser.Math.Clamp(endlessMinutes / 10, 0, 1);
+  const endlessChaseBonus = Phaser.Math.Clamp(endlessMinutes / tuning.endlessChaseRampMinutes, 0, 1);
   const endlessChaseMul = Phaser.Math.Linear(
     chaseSpeedMul,
-    ENDLESS_CHASE_SPEED_MAX || 1.3,
+    ENDLESS_CHASE_SPEED_MAX,
     endlessChaseBonus
   );
 
@@ -427,12 +419,12 @@ export function moveEnemiesTowardsPlayer(scene, builtOrGrid = null) {
     if ((scene.elapsedTime || 0) < knockUntil) {
       const dirX = enemy.getData("knockbackDirX") || 0;
       const dirY = enemy.getData("knockbackDirY") || 0;
-      const kbSpeed = enemy.getData("knockbackSpeed") || 140;
+      const kbSpeed = enemy.getData("knockbackSpeed") || tuning.knockbackSpeed;
       enemy.setVelocity(dirX * kbSpeed, dirY * kbSpeed);
       continue;
     }
 
-    const speed = enemy.getData("speed") || 60;
+    const speed = enemy.getData("speed") || regular.fallbackEnemySpeed;
     let speedScale = 1;
     const type = enemy.getData("type") || "grunt";
     const behaviorRaw = enemy.getData("behavior");
@@ -458,14 +450,14 @@ export function moveEnemiesTowardsPlayer(scene, builtOrGrid = null) {
         player.x,
         player.y
       );
-      const desiredMin = 220;
-      const desiredMax = 320;
+      const desiredMin = shooter.nearDistance;
+      const desiredMax = shooter.farDistance;
 
-      if (dist < desiredMin * 0.85) {
+      if (dist < desiredMin * shooter.retreatMultiplier) {
         // too close: back away
         dirX = -Math.cos(baseAngle);
         dirY = -Math.sin(baseAngle);
-      } else if (dist > desiredMax * 1.1) {
+      } else if (dist > desiredMax * shooter.approachMultiplier) {
         // too far: move in
         dirX = Math.cos(baseAngle);
         dirY = Math.sin(baseAngle);
@@ -476,7 +468,7 @@ export function moveEnemiesTowardsPlayer(scene, builtOrGrid = null) {
         const preferred = enemy.getData("preferredAngle") ?? currentAngle;
         let diff = Phaser.Math.Angle.Wrap(preferred - currentAngle);
         const tangentSign = diff > 0 ? 1 : -1;
-        const tangentWeight = 0.65;
+        const tangentWeight = shooter.tangentWeight;
         dirX = tangentSign * -Math.sin(currentAngle) * tangentWeight;
         dirY = tangentSign * Math.cos(currentAngle) * tangentWeight;
       }
@@ -486,8 +478,8 @@ export function moveEnemiesTowardsPlayer(scene, builtOrGrid = null) {
       if (now >= nextShotAt) {
         fireRangedShot(scene, enemy, player);
         const progress = getShooterTimeProgress(scene);
-        const endlessCdBonus = Math.min(0.25, endlessMinutes * 0.015);
-        const cd = Math.max(1.6, 3 + (2 - 3) * progress - endlessCdBonus);
+        const endlessCdBonus = Math.min(shooter.endlessCooldownBonusCap, endlessMinutes * shooter.endlessCooldownBonusPerMinute);
+        const cd = Math.max(shooter.minCooldown, shooter.cooldownStart + (shooter.cooldownEnd - shooter.cooldownStart) * progress - endlessCdBonus);
         enemy.setData("nextShotAt", now + cd);
       }
     } else {
@@ -501,7 +493,7 @@ export function moveEnemiesTowardsPlayer(scene, builtOrGrid = null) {
         const baseAggroRadius =
           enemy.getData("monsters_behaviorBaseAggroRadius") ||
           enemy.getData("monsters_behaviorAggroRadius") ||
-          260;
+          tuning.aggroRadius;
         const aggroRadius = baseAggroRadius * aggroRadiusMul;
         enemy.setData("monsters_behaviorAggroRadius", aggroRadius);
         let monsters_behaviorAggro = enemy.getData("monsters_behaviorAggro");
@@ -522,7 +514,7 @@ export function moveEnemiesTowardsPlayer(scene, builtOrGrid = null) {
           if (typeof roamAngle !== "number") {
             roamAngle = randomFrom(scene)() * Math.PI * 2;
           }
-          const jitter = randomFrom(scene)() * 0.16 - 0.08;
+          const jitter = randomFrom(scene)() * tuning.roamJitter - tuning.roamJitterOffset;
           roamAngle += jitter;
           enemy.setData("monsters_behaviorRoamAngle", roamAngle);
 
@@ -530,7 +522,7 @@ export function moveEnemiesTowardsPlayer(scene, builtOrGrid = null) {
           dirY = Math.sin(roamAngle);
 
           // Keep roaming slower to soften pressure.
-          speedScale = 0.55;
+          speedScale = tuning.roamSpeedMultiplier;
         }
       } else {
         // Fallback: direct chase.
@@ -543,7 +535,7 @@ export function moveEnemiesTowardsPlayer(scene, builtOrGrid = null) {
     let sepX = 0;
     let sepY = 0;
     let sepCount = 0;
-    const separationRadius = 72;
+    const separationRadius = tuning.separationRadius;
     const separationRadiusSq = separationRadius * separationRadius;
     const neighbors = getNeighborsForSeparation(enemy, grid, cellSize);
     for (let i = 0; i < neighbors.length; i += 1) {
@@ -569,7 +561,7 @@ export function moveEnemiesTowardsPlayer(scene, builtOrGrid = null) {
       const normSepY = sepY / lenSep;
 
       // Separation blend weight.
-      const w = 0.9;
+      const w = tuning.separationWeight;
       finalDirX += normSepX * w;
       finalDirY += normSepY * w;
 
@@ -585,7 +577,7 @@ export function moveEnemiesTowardsPlayer(scene, builtOrGrid = null) {
       let shSepX = 0;
       let shSepY = 0;
       let shCount = 0;
-      const shooterSepRadius = 96;
+      const shooterSepRadius = regular.shooterSeparationRadius;
       const shooterSepRadiusSq = shooterSepRadius * shooterSepRadius;
       for (let i = 0; i < neighbors.length; i += 1) {
         const other = neighbors[i];
@@ -603,7 +595,7 @@ export function moveEnemiesTowardsPlayer(scene, builtOrGrid = null) {
       }
       if (shCount > 0) {
         const lenSh = Math.sqrt(shSepX * shSepX + shSepY * shSepY) || 1;
-        const shW = 1.2;
+        const shW = regular.shooterSeparationWeight;
         finalDirX += (shSepX / lenSh) * shW;
         finalDirY += (shSepY / lenSh) * shW;
         const lenFinal = Math.sqrt(
@@ -684,8 +676,8 @@ export function onEnemyHitByEnemyProjectile(scene, enemy, proj) {
   }
 
   // No HP damage here; only short knockback.
-  const kbSpeed = 140;
-  const duration = 0.12;
+  const kbSpeed = tuning.knockbackSpeed;
+  const duration = tuning.knockbackSeconds;
   enemy.setData("knockbackDirX", dirX);
   enemy.setData("knockbackDirY", dirY);
   enemy.setData("knockbackSpeed", kbSpeed);

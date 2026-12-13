@@ -5,17 +5,14 @@ import {
   CELL_MAX_COUNT,
   USE_PIXEL_SPRITES,
 } from "../config/constants.js";
+import { BALANCE } from "../core/balance.js";
 import { randomFrom } from "../core/random.js";
 
 // 이론상 장착 가능한 최대 뱃지 슬롯 수 (실제 사용 슬롯 수는 scene.badgeSlotCount로 제한)
-const MAX_EQUIPPED = 8;
+const { badges, badgeSlots, playerHitRadius } = BALANCE.modes.regular;
 
 // rarity weights for badge draw rolls
-export const RARITY_WEIGHTS = {
-  normal: 0.5,
-  epic: 0.4,
-  unique: 0.1,
-};
+export const RARITY_WEIGHTS = badges.rarityWeights;
 
 function ensureState(scene) {
   if (!scene.badgesEquipped) {
@@ -67,7 +64,7 @@ export function getEquippedBadgeNames(scene) {
 export function equipBadgeAtSlot(scene, badgeId, slotIndex) {
   ensureState(scene);
   const equipped = scene.badgesEquipped;
-  const index = Math.max(0, Math.min(slotIndex ?? 0, MAX_EQUIPPED - 1));
+  const index = Math.max(0, Math.min(slotIndex ?? 0, badgeSlots.max - 1));
 
   while (equipped.length <= index) {
     equipped.push(null);
@@ -136,10 +133,10 @@ export function getAvailableBadges(scene, maxCount = 2) {
 export function modifyKillScore(scene, baseScore) {
   let multiplier = 1.0;
   if (hasBadge(scene, "give_me_more")) {
-    multiplier *= 1.5;
+    multiplier *= badges.scoreMultiplier;
   }
   if (hasBadge(scene, "give_me_more_plus")) {
-    multiplier *= 2.0;
+    multiplier *= badges.scorePlusMultiplier;
   }
   return Math.round(baseScore * multiplier);
 }
@@ -155,11 +152,11 @@ export function onEnemyKilled(scene, enemy) {
   // Blood Hungry: 300킬마다 HP +2 (not at full health)
   if (hasBadge(scene, "blood_hungry")) {
     scene.bloodHungryKillCounter = (scene.bloodHungryKillCounter || 0) + 1;
-    if (scene.bloodHungryKillCounter >= 300) {
-      scene.bloodHungryKillCounter -= 300;
+    if (scene.bloodHungryKillCounter >= badges.bloodHungryKills) {
+      scene.bloodHungryKillCounter -= badges.bloodHungryKills;
       if (scene.playerHp < scene.playerMaxHp) {
         const beforeHp = scene.playerHp || 0;
-        scene.playerHp = Math.min((scene.playerHp || 0) + 2, scene.playerMaxHp ?? 0);
+        scene.playerHp = Math.min((scene.playerHp || 0) + badges.bloodHungryHeal, scene.playerMaxHp ?? 0);
         const healed = scene.playerHp - beforeHp;
         if (scene.hpText) {
           scene.hpText.setText(`${scene.playerHp}/${scene.playerMaxHp}`);
@@ -181,12 +178,12 @@ export function updateRegenBadge(scene, dt) {
   ensureState(scene);
   const elapsed = typeof scene.elapsedTime === "number" ? scene.elapsedTime : 0;
   const last = scene.regenLastHealTime ?? 0;
-  if (elapsed - last < 60) return;
-  scene.regenLastHealTime = last + 60;
+  if (elapsed - last < badges.regenInterval) return;
+  scene.regenLastHealTime = last + badges.regenInterval;
   const hp = scene.playerHp ?? 0;
   const maxHp = scene.playerMaxHp ?? hp;
   if (hp >= maxHp) return;
-  const healAmount = 2;
+  const healAmount = badges.regenHeal;
   scene.playerHp = Math.min(hp + healAmount, maxHp);
   if (scene.hpText) {
     scene.hpText.setText(`${scene.playerHp}/${scene.playerMaxHp}`);
@@ -199,10 +196,10 @@ export function updateRegenBadge(scene, dt) {
 export function getCellMaxBonus(scene) {
   let bonus = 0;
   if (hasBadge(scene, "cell_limit")) {
-    bonus += 1;
+    bonus += badges.cellBonus;
   }
   if (hasBadge(scene, "cell_limit_plus")) {
-    bonus += 2;
+    bonus += badges.cellPlusBonus;
   }
   return bonus;
 }
@@ -210,10 +207,10 @@ export function getCellMaxBonus(scene) {
 export function getMaxHpBonus(scene) {
   let bonus = 0;
   if (hasBadge(scene, "additional_heart_limit")) {
-    bonus += 2;
+    bonus += badges.hpBonus;
   }
   if (hasBadge(scene, "extra_heart_limit_plus")) {
-    bonus += 4;
+    bonus += badges.hpPlusBonus;
   }
   return bonus;
 }
@@ -222,7 +219,7 @@ export function getMaxHpBonus(scene) {
 export function getMaxFragmentBonus(scene) {
   let bonus = 0;
   if (hasBadge(scene, "extra_fragments")) {
-    bonus += 1;
+    bonus += badges.fragmentBonus;
   }
   return bonus;
 }
@@ -231,7 +228,7 @@ export function getMaxFragmentBonus(scene) {
 export function getPlayerSpeedMultiplier(scene) {
   let mul = 1.0;
   if (hasBadge(scene, "runner")) {
-    mul *= 1.5;
+    mul *= badges.playerSpeedMultiplier;
   }
   return mul;
 }
@@ -240,7 +237,7 @@ export function getPlayerSpeedMultiplier(scene) {
 export function getEnemySpawnMultiplier(scene) {
   let mul = 1.0;
   if (hasBadge(scene, "i_am_legend")) {
-    mul *= 1.5;
+    mul *= badges.enemySpawnMultiplier;
   }
   return mul;
 }
@@ -249,7 +246,7 @@ export function getEnemySpawnMultiplier(scene) {
 export function getFragmentSpawnIntervalMultiplier(scene) {
   let mul = 1.0;
   if (hasBadge(scene, "fragment_collector")) {
-    mul *= 0.7; // 간격 30% 감소 → 더 자주 스폰
+    mul *= badges.fragmentIntervalMultiplier; // 간격 30% 감소 → 더 자주 스폰
   }
   return mul;
 }
@@ -258,10 +255,10 @@ export function getFragmentSpawnIntervalMultiplier(scene) {
 export function getPlayerScaleMultiplier(scene) {
   let mul = 1.0;
   if (hasBadge(scene, "smaller")) {
-    mul *= 0.85;
+    mul *= badges.smallPlayerScale;
   }
    if (hasBadge(scene, "smaller_plus")) {
-    mul *= 0.8;
+    mul *= badges.tinyPlayerScale;
   }
   return mul;
 }
@@ -275,7 +272,7 @@ export function updatePlayerScaleFromBadges(scene) {
   scene.player.setScale(finalScale);
 
   if (scene.player.body && scene.player.body.setCircle) {
-    const baseRadius = 16;
+    const baseRadius = playerHitRadius;
     const radius = baseRadius * scaleMul;
     if (USE_PIXEL_SPRITES) {
       const offset = 64 - radius;

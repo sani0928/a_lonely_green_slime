@@ -9,7 +9,7 @@ import {
   PLAYER_MAX_HP_CAP,
   WORLD_HEIGHT,
   WORLD_WIDTH,
-} from "../config/constants.js";
+} from "./balance.js";
 
 // Plain data only: this module is safe to import from Node as well as Phaser.
 export function createRunState() {

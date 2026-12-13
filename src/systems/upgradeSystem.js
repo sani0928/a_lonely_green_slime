@@ -32,14 +32,16 @@ import {
 import { showScoreGain } from "./hudSystem.js";
 import { BADGES } from "../badges/badgeDefinitions.js";
 import { t } from "../i18n.js";
+import { BALANCE } from "../core/balance.js";
 import { randomFrom, randomInt } from "../core/random.js";
 
 /** Skip reward score when skipping a badge draw result, by rarity. */
-const SKIP_SCORE_BY_RARITY = { normal: 500, epic: 1000, unique: 3000 };
+const { cells, damage: hitTuning, enemies, fragments, modes: { regular } } = BALANCE;
+const { pickups } = regular;
 
 function getSkipScoreForBadge(badge) {
   const r = badge && badge.rarity ? badge.rarity : "normal";
-  return SKIP_SCORE_BY_RARITY[r] ?? SKIP_SCORE_BY_RARITY.normal;
+  return regular.badges.skipScore[r] ?? regular.badges.skipScore.normal;
 }
 
 function countActiveFragments(scene) {
@@ -55,7 +57,7 @@ function countActiveFragments(scene) {
 export function spawnUpgradeItem(scene) {
   if (!scene.worldWidth || !scene.worldHeight) return false;
 
-  const baseMaxActive = 3;
+  const baseMaxActive = regular.maxActiveFragments;
   const maxActive = baseMaxActive + getMaxFragmentBonus(scene);
   if (countActiveFragments(scene) >= maxActive) {
     return false;
@@ -84,7 +86,7 @@ export function spawnUpgradeItem(scene) {
     }
 
     if (item.setScale) {
-      item.setScale(0.55);
+      item.setScale(pickups.fragmentPixelScale);
     }
 
     if (item.body) {
@@ -92,7 +94,7 @@ export function spawnUpgradeItem(scene) {
         item.body.setAllowGravity(false);
       }
       if (item.body.setCircle) {
-        const radius = 28;
+        const radius = pickups.fragmentPixelRadius;
         const offset = 64 - radius;
         item.body.setCircle(radius, offset, offset);
       }
@@ -100,7 +102,7 @@ export function spawnUpgradeItem(scene) {
   } else {
     item = scene.items.create(x, y, "bullet");
     if (item.setScale) {
-      item.setScale(1.4);
+      item.setScale(pickups.fragmentFallbackScale);
     }
     if (item.setTint) {
       item.setTint(0x81c784);
@@ -110,7 +112,7 @@ export function spawnUpgradeItem(scene) {
         item.body.setAllowGravity(false);
       }
       if (item.setCircle) {
-        item.setCircle(4);
+        item.setCircle(pickups.fragmentFallbackRadius);
       }
     }
   }
@@ -165,9 +167,9 @@ export function spawnPachinkoTicket(scene, x, y, options = {}) {
   ticket.setVisible(true);
   ticket.setDepth(9);
   if (textureKey === "pachinko_ticket") {
-    ticket.setScale(0.48);
+    ticket.setScale(pickups.ticketPixelScale);
   } else {
-    ticket.setScale(1.8);
+    ticket.setScale(pickups.ticketFallbackScale);
     ticket.setTint(0xffd54f);
   }
 
@@ -176,9 +178,9 @@ export function spawnPachinkoTicket(scene, x, y, options = {}) {
   }
   if (ticket.body.setCircle) {
     if (textureKey === "pachinko_ticket") {
-      ticket.body.setCircle(46, 18, 22);
+      ticket.body.setCircle(pickups.ticketPixelBody.radius, pickups.ticketPixelBody.offsetX, pickups.ticketPixelBody.offsetY);
     } else {
-      ticket.body.setCircle(5);
+      ticket.body.setCircle(pickups.ticketAndPotionFallbackRadius);
     }
   }
 
@@ -191,9 +193,9 @@ export function spawnPachinkoTicket(scene, x, y, options = {}) {
     const speed =
       typeof options.speed === "number"
         ? options.speed
-        : randomInt(scene, 160, 260);
+        : randomInt(scene, pickups.ticketSpeedMin, pickups.ticketSpeedMax);
     const stopAfter =
-      typeof options.stopAfter === "number" ? options.stopAfter : 0.45;
+      typeof options.stopAfter === "number" ? options.stopAfter : pickups.burstSeconds;
     ticket.setData("burstStopAt", (scene.elapsedTime || 0) + stopAfter);
     ticket.setVelocity(Math.cos(angle) * speed, Math.sin(angle) * speed);
   }
@@ -215,9 +217,9 @@ export function spawnHealthPotion(scene, x, y, options = {}) {
   potion.setVisible(true);
   potion.setDepth(9);
   if (textureKey === "health_potion") {
-    potion.setScale(0.42);
+    potion.setScale(pickups.potionPixelScale);
   } else {
-    potion.setScale(2);
+    potion.setScale(pickups.potionFallbackScale);
     potion.setTint(0xff5f8f);
   }
 
@@ -226,9 +228,9 @@ export function spawnHealthPotion(scene, x, y, options = {}) {
   }
   if (potion.body.setCircle) {
     if (textureKey === "health_potion") {
-      potion.body.setCircle(42, 22, 34);
+      potion.body.setCircle(pickups.potionPixelBody.radius, pickups.potionPixelBody.offsetX, pickups.potionPixelBody.offsetY);
     } else {
-      potion.body.setCircle(5);
+      potion.body.setCircle(pickups.ticketAndPotionFallbackRadius);
     }
   }
 
@@ -241,9 +243,9 @@ export function spawnHealthPotion(scene, x, y, options = {}) {
     const speed =
       typeof options.speed === "number"
         ? options.speed
-        : randomInt(scene, 150, 240);
+        : randomInt(scene, pickups.potionSpeedMin, pickups.potionSpeedMax);
     const stopAfter =
-      typeof options.stopAfter === "number" ? options.stopAfter : 0.45;
+      typeof options.stopAfter === "number" ? options.stopAfter : pickups.burstSeconds;
     potion.setData("burstStopAt", (scene.elapsedTime || 0) + stopAfter);
     potion.setVelocity(Math.cos(angle) * speed, Math.sin(angle) * speed);
   }
@@ -251,13 +253,11 @@ export function spawnHealthPotion(scene, x, y, options = {}) {
   return true;
 }
 
-const CHAIN_ATTACK_RADIUS = 220;
-const CHAIN_ATTACK_MAX_HOPS = 2;
 
 function findChainTarget(scene, sourceEnemy, bullet) {
   if (!scene.enemies) return null;
   let nearest = null;
-  let nearestDistSq = CHAIN_ATTACK_RADIUS * CHAIN_ATTACK_RADIUS;
+  let nearestDistSq = regular.chainAttackRadius * regular.chainAttackRadius;
   const sx = sourceEnemy.x;
   const sy = sourceEnemy.y;
 
@@ -278,7 +278,7 @@ function findChainTarget(scene, sourceEnemy, bullet) {
 
 /** Base kill score source order: enemy scoreValue -> ENEMY_TYPES[type].score -> default 10. */
 function getBaseKillScore(enemy) {
-  if (!enemy || !enemy.getData) return 10;
+  if (!enemy || !enemy.getData) return enemies.fallbackScore;
 
   const scoreFromData = enemy.getData("scoreValue");
   if (typeof scoreFromData === "number" && scoreFromData > 0) {
@@ -291,7 +291,7 @@ function getBaseKillScore(enemy) {
     return ENEMY_TYPES[type].score;
   }
 
-  return 10;
+  return enemies.fallbackScore;
 }
 
 /** Coin tier by score value: 100+ diamond, 50+ gold, 30+ silver, otherwise copper. */
@@ -310,9 +310,9 @@ function spawnCoinsForEnemy(scene, enemy, baseScore) {
   if (typeof baseScore !== "number" || baseScore <= 0) return;
 
   const x =
-    enemy.x + randomInt(scene, -4, 4);
+    enemy.x + randomInt(scene, -regular.coinSpawnJitter, regular.coinSpawnJitter);
   const y =
-    enemy.y + randomInt(scene, -4, 4);
+    enemy.y + randomInt(scene, -regular.coinSpawnJitter, regular.coinSpawnJitter);
 
   let coin;
 
@@ -333,7 +333,7 @@ function spawnCoinsForEnemy(scene, enemy, baseScore) {
       coin = scene.coins.create(x, y, "coins");
     }
     if (coin && coin.setScale) {
-      coin.setScale(0.5);
+      coin.setScale(pickups.coinPixelScale);
     }
   } else {
     coin = scene.coins.create(x, y, "coin");
@@ -352,11 +352,11 @@ function spawnCoinsForEnemy(scene, enemy, baseScore) {
   }
   if (coin.body.setCircle) {
     if (canUsePixelCoins && coin.texture && coin.texture.key === "coins") {
-      const radius = 42;
+      const radius = pickups.coinPixelRadius;
       const offset = 64 - radius;
       coin.body.setCircle(radius, offset, offset);
     } else {
-      coin.body.setCircle(14);
+      coin.body.setCircle(pickups.coinFallbackRadius);
     }
   }
 
@@ -380,7 +380,7 @@ export function onBulletHitEnemy(scene, bullet, enemy) {
   // Chain Attack: after hitting one target, bounce to nearby targets (up to max hops).
   if (hasChain && isHoming && bullet.getData) {
     const currentChains = bullet.getData("chainCount") || 0;
-    if (currentChains < CHAIN_ATTACK_MAX_HOPS) {
+    if (currentChains < regular.chainAttackMaxHops) {
       const nextTarget = findChainTarget(scene, enemy, bullet);
       if (nextTarget) {
         const dx = nextTarget.x - bullet.x;
@@ -389,7 +389,7 @@ export function onBulletHitEnemy(scene, bullet, enemy) {
         bullet.setData("chainCount", currentChains + 1);
         bullet.setData("homing", true);
         bullet.setData("targetRef", nextTarget);
-        bullet.setVelocity((dx / len) * 320, (dy / len) * 320);
+        bullet.setVelocity((dx / len) * cells.homingSpeed, (dy / len) * cells.homingSpeed);
         if (scene.cellEmitter) {
           scene.cellEmitter.emitParticleAt(bullet.x, bullet.y);
         }
@@ -408,10 +408,10 @@ export function onBulletHitEnemy(scene, bullet, enemy) {
 
   // Base damage with per-hit variance (~80% to 120%).
   const baseDamage = scene.playerAttackPower || 1;
-  const factor = 0.8 + randomFrom(scene)() * 0.4;
+  const factor = hitTuning.varianceStart + randomFrom(scene)() * hitTuning.varianceRange;
   let damage = Math.max(1, Math.round(baseDamage * factor));
-  const isCritical = hasBadge(scene, "critical") && randomFrom(scene)() < 0.2;
-  if (isCritical) damage *= 2;
+  const isCritical = hasBadge(scene, "critical") && randomFrom(scene)() < hitTuning.criticalChance;
+  if (isCritical) damage *= hitTuning.criticalMultiplier;
 
   // Capture base score before destroy; score metadata may be unavailable afterward.
   // This prevents incorrect fallback scoring after enemy destruction.
@@ -433,8 +433,8 @@ export function onBulletHitEnemy(scene, bullet, enemy) {
       const len = Math.sqrt(dx * dx + dy * dy) || 1;
       enemy.setData("knockbackDirX", dx / len);
       enemy.setData("knockbackDirY", dy / len);
-      enemy.setData("knockbackSpeed", 140);
-      enemy.setData("knockbackUntil", (scene.elapsedTime || 0) + 0.12);
+      enemy.setData("knockbackSpeed", enemies.knockbackSpeed);
+      enemy.setData("knockbackUntil", (scene.elapsedTime || 0) + enemies.knockbackSeconds);
     }
     return;
   }
@@ -455,9 +455,9 @@ export function onBulletHitEnemy(scene, bullet, enemy) {
   ) {
     const spawned = spawnUpgradeItem(scene);
     const k = scene.killCount || 0;
-    const baseAdd = 24 + Math.floor(k / 120) * 6;
+    const baseAdd = fragments.killStepBase + Math.floor(k / fragments.killsPerStepIncrease) * fragments.killStepIncrease;
     const intervalMul = getFragmentSpawnIntervalMultiplier(scene);
-    const add = Math.max(8, Math.round(baseAdd * intervalMul));
+    const add = Math.max(fragments.minKillStep, Math.round(baseAdd * intervalMul));
 
     if (spawned) {
       scene.nextItemKillThreshold += add;
@@ -962,7 +962,7 @@ export function applyUpgrade(scene, choice) {
     case "attack": {
       const count = scene.attackUpgradeCount ?? 0;
       if (count >= (ATTACK_UPGRADE_MAX ?? 20)) break;
-      const amount = ATTACK_UPGRADE_AMOUNTS[count] ?? 3;
+      const amount = ATTACK_UPGRADE_AMOUNTS[count] ?? regular.attackUpgradeFallback;
       scene.attackUpgradeCount = count + 1;
       scene.playerAttackPower =
         (scene.playerAttackPower ?? PLAYER_BASE_ATTACK) + amount;
@@ -972,7 +972,7 @@ export function applyUpgrade(scene, choice) {
       // Heal current HP by +2, capped at current max HP (does not change max HP).
       const maxHp = scene.playerMaxHp ?? (PLAYER_MAX_HP_CAP ?? 10);
       const beforeHp = scene.playerHp ?? 0;
-      scene.playerHp = Math.min(beforeHp + 2, maxHp);
+      scene.playerHp = Math.min(beforeHp + BALANCE.healthUpgradeAmount, maxHp);
       scene.hpText.setText(`${scene.playerHp}/${scene.playerMaxHp}`);
       const healed = scene.playerHp - beforeHp;
       if (healed > 0 && typeof scene.showHpHeal === "function") {
@@ -1011,7 +1011,7 @@ export function updateCoinLifetime(scene, now) {
       coin.setData("burstStopped", true);
     }
 
-    if (age >= 30) {
+    if (age >= regular.coinLifetime) {
       if (coin.destroy) coin.destroy();
       return;
     }
@@ -1067,7 +1067,7 @@ export function updateCoinLifetime(scene, now) {
 
     const lifetime = item.getData("isHealthPotion")
       ? HEALTH_POTION_LIFETIME_SEC
-      : 30;
+      : regular.ticketLifetime;
 
     if (age >= lifetime) {
       if (item.destroy) item.destroy();

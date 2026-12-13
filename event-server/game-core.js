@@ -4,16 +4,19 @@
  */
 import { createRunState } from "../src/core/runState.js";
 import { createSeededRandom } from "../src/core/random.js";
-import { difficultyProfileAt } from "../src/core/difficulty.js";
+import { difficultyProfileAt, equivalentAttackUpgrades, maxEquivalentAttackUpgrades } from "../src/core/difficulty.js";
+import {
+  BALANCE, CLEAR_TIME_SEC, ENEMY_DIFFICULTY_TIME_SCALE, EXTRA_ENEMIES_CAP, INITIAL_ITEM_KILL_THRESHOLD,
+  ITEM_SPAWN_MARGIN, PHASE_SPAWN_AMOUNT_BONUS, TICK_HZ, WORLD_HEIGHT, WORLD_WIDTH,
+} from "../src/core/balance.js";
 import { moveWithinBounds } from "../src/core/movement.js";
 import { applyEnemyDamage, createEnemy, moveEnemies } from "../src/core/enemyRules.js";
 import { damagePlayer, overlaps } from "../src/core/collisionRules.js";
 import { advanceCellAngle, cellPosition, nearestTarget } from "../src/core/cellRules.js";
 import { applyUpgradeChoice } from "../src/core/upgradeRules.js";
-const WORLD_SIZE = 3200;
-const MAX_SECONDS = 60 * 60;
-const CLEAR_SECONDS = 15 * 60;
-const TICK_SECONDS = 1 / 20;
+
+const { cells, damage, fragments, magnet, modes: { event } } = BALANCE;
+const TICK_SECONDS = 1 / TICK_HZ;
 const CHECKPOINT_VERSION = 1;
 
 export class EventGameCore {
@@ -32,7 +35,7 @@ export class EventGameCore {
     this.cellProjectiles = [];
     this.coins = [];
     this.items = [];
-    this.nextItemKillThreshold = 20;
+    this.nextItemKillThreshold = INITIAL_ITEM_KILL_THRESHOLD;
     this.nextEnemyId = 1;
     this.nextEntityId = 1;
     this.spawnAccumulator = 0;
@@ -55,7 +58,7 @@ export class EventGameCore {
 
   tick(dt = TICK_SECONDS) {
     if (this.finished) return;
-    const step = Math.min(Math.max(0, Number(dt) || 0), 0.25);
+    const step = Math.min(Math.max(0, Number(dt) || 0), event.maxTickSeconds);
     this.elapsed += step;
     this.movePlayer(step);
     advanceCellAngle(this.cells, step);
@@ -65,17 +68,17 @@ export class EventGameCore {
     const cap = profile.maxActiveEnemies;
     while (this.spawnAccumulator >= spawnDelay && this.enemies.length < cap) {
       this.spawnAccumulator -= spawnDelay;
-      const amount = 1 + Math.round(4 * profile.pressure) + (profile.phase === 3 ? 3 : profile.phase === 2 ? 2 : 1);
+      const amount = 1 + Math.round(EXTRA_ENEMIES_CAP * profile.pressure) + PHASE_SPAWN_AMOUNT_BONUS[profile.phase];
       for (let count = 0; count < amount && this.enemies.length < cap; count += 1) this.spawnEnemy();
     }
     this.moveAndResolveEnemies(step);
     this.updateRewards(step);
-    if (this.elapsed >= MAX_SECONDS || this.player.hp <= 0) this.finished = true;
+    if (this.elapsed >= event.maxSeconds || this.player.hp <= 0) this.finished = true;
   }
 
   playerStrength() {
-    const extraCells = Math.max(0, this.cells.activeCount - 3);
-    return Math.min(1, ((this.attackUpgradeCount || 0) + extraCells * 2) / 30);
+    const current = equivalentAttackUpgrades(this.attackUpgradeCount || 0, this.cells.activeCount);
+    return Math.min(1, current / maxEquivalentAttackUpgrades());
   }
 
   movePlayer(dt) {
@@ -84,7 +87,7 @@ export class EventGameCore {
       this.input,
       this.elapsed,
       dt,
-      { width: WORLD_SIZE, height: WORLD_SIZE },
+      { width: WORLD_WIDTH, height: WORLD_HEIGHT },
       this.player.speed
     );
     this.player.x = next.x;
@@ -93,10 +96,10 @@ export class EventGameCore {
 
   spawnEnemy() {
     const angle = this.random() * Math.PI * 2;
-    const distance = 820 + this.random() * 420;
-    const x = Math.min(WORLD_SIZE, Math.max(0, this.player.x + Math.cos(angle) * distance));
-    const y = Math.min(WORLD_SIZE, Math.max(0, this.player.y + Math.sin(angle) * distance));
-    const enemy = createEnemy(this, this.random, { x, y }, 1 + this.elapsed / 75);
+    const distance = event.spawnDistance + this.random() * event.spawnDistanceRange;
+    const x = Math.min(WORLD_WIDTH, Math.max(0, this.player.x + Math.cos(angle) * distance));
+    const y = Math.min(WORLD_HEIGHT, Math.max(0, this.player.y + Math.sin(angle) * distance));
+    const enemy = createEnemy(this, this.random, { x, y }, 1 + this.elapsed / ENEMY_DIFFICULTY_TIME_SCALE);
     enemy.id = this.nextEnemyId++;
     this.enemies.push(enemy);
   }
@@ -108,14 +111,14 @@ export class EventGameCore {
       projectile.x += projectile.vx * dt;
       projectile.y += projectile.vy * dt;
       if (this.elapsed >= projectile.expiresAt) return false;
-      if (overlaps(projectile, this.player, 20)) {
-        damagePlayer(this, 1, this.elapsed);
+      if (overlaps(projectile, this.player, event.projectileHitRadius)) {
+        damagePlayer(this, damage.projectile, this.elapsed);
         return false;
       }
       return true;
     });
     this.enemies = this.enemies.filter((enemy) => {
-      if (overlaps(enemy, this.player, 28)) damagePlayer(this, 1, this.elapsed);
+      if (overlaps(enemy, this.player, event.enemyHitRadius)) damagePlayer(this, damage.contact, this.elapsed);
       return enemy.hp > 0;
     });
     this.updateCellProjectiles(dt);
@@ -140,12 +143,12 @@ export class EventGameCore {
         const dx = orbit.x - projectile.x;
         const dy = orbit.y - projectile.y;
         const distance = Math.hypot(dx, dy);
-        if (distance <= 24) {
+        if (distance <= cells.returnSnapDistance) {
           projectile.x = orbit.x;
           projectile.y = orbit.y;
           projectile.returning = false;
         } else {
-          const speed = Math.min(Math.max(440, this.player.speed * 1.6), distance * 8);
+          const speed = Math.min(Math.max(cells.returnSpeed, this.player.speed * cells.returnPlayerSpeedMultiplier), distance * cells.returnDistanceMultiplier);
           projectile.x += (dx / distance) * speed * dt;
           projectile.y += (dy / distance) * speed * dt;
         }
@@ -155,11 +158,11 @@ export class EventGameCore {
         const dx = target.x - projectile.x;
         const dy = target.y - projectile.y;
         const distance = Math.hypot(dx, dy) || 1;
-        projectile.x += (dx / distance) * 320 * dt;
-        projectile.y += (dy / distance) * 320 * dt;
-        if (distance <= 22) {
-          const damage = Math.max(1, Math.round(this.player.attack * (0.8 + this.random() * 0.4)));
-          if (applyEnemyDamage(this, target, damage)) {
+        projectile.x += (dx / distance) * cells.homingSpeed * dt;
+        projectile.y += (dy / distance) * cells.homingSpeed * dt;
+        if (distance <= event.cellHitRadius) {
+          const hitDamage = Math.max(1, Math.round(this.player.attack * (damage.varianceStart + this.random() * damage.varianceRange)));
+          if (applyEnemyDamage(this, target, hitDamage)) {
             // The regular mode awards score when this coin is collected, not
             // when the enemy is destroyed.
             this.score -= target.scoreValue;
@@ -173,7 +176,7 @@ export class EventGameCore {
         }
         continue;
       }
-      const nextTarget = nearestTarget(orbit, this.enemies, 280);
+      const nextTarget = nearestTarget(orbit, this.enemies, cells.lockOnRadius);
       if (nextTarget) {
         projectile.x = orbit.x;
         projectile.y = orbit.y;
@@ -195,11 +198,11 @@ export class EventGameCore {
     if (this.killCount < this.nextItemKillThreshold) return;
     this.items.push({
       id: this.nextEntityId++, kind: "fragment",
-      x: 120 + this.random() * (WORLD_SIZE - 240),
-      y: 120 + this.random() * (WORLD_SIZE - 240),
+      x: ITEM_SPAWN_MARGIN + this.random() * (WORLD_WIDTH - ITEM_SPAWN_MARGIN * 2),
+      y: ITEM_SPAWN_MARGIN + this.random() * (WORLD_HEIGHT - ITEM_SPAWN_MARGIN * 2),
     });
-    const add = 24 + Math.floor(this.killCount / 120) * 6;
-    this.nextItemKillThreshold = this.killCount + Math.max(8, Math.round(add));
+    const add = fragments.killStepBase + Math.floor(this.killCount / fragments.killsPerStepIncrease) * fragments.killStepIncrease;
+    this.nextItemKillThreshold = this.killCount + Math.max(fragments.minKillStep, Math.round(add));
   }
 
   updateRewards(dt) {
@@ -207,18 +210,18 @@ export class EventGameCore {
       const dx = this.player.x - coin.x;
       const dy = this.player.y - coin.y;
       const distance = Math.hypot(dx, dy);
-      if (distance > 0 && distance <= 80) {
-        coin.x += (dx / distance) * 450 * dt;
-        coin.y += (dy / distance) * 450 * dt;
+      if (distance > 0 && distance <= magnet.radius) {
+        coin.x += (dx / distance) * magnet.pullSpeed * dt;
+        coin.y += (dy / distance) * magnet.pullSpeed * dt;
       }
-      if (Math.hypot(this.player.x - coin.x, this.player.y - coin.y) <= 28) {
+      if (Math.hypot(this.player.x - coin.x, this.player.y - coin.y) <= event.coinPickupRadius) {
         this.score += coin.value;
         return false;
       }
       return true;
     });
     for (const item of this.items) {
-      if (this.pendingChoice || Math.hypot(this.player.x - item.x, this.player.y - item.y) > 36) continue;
+      if (this.pendingChoice || Math.hypot(this.player.x - item.x, this.player.y - item.y) > event.fragmentPickupRadius) continue;
       this.pendingChoice = ["cell_count", "attack", "hp"];
       item.picked = true;
     }
@@ -230,9 +233,9 @@ export class EventGameCore {
   }
 
   static resultFromSnapshot(state, elapsed = state.elapsed) {
-    const isClear = elapsed >= CLEAR_SECONDS;
-    const score = isClear ? Math.round(state.score * 1.5) : state.score;
-    return { score, play_seconds: Math.min(MAX_SECONDS, state.elapsed), is_clear: isClear, state };
+    const isClear = elapsed >= CLEAR_TIME_SEC;
+    const score = isClear ? Math.round(state.score * BALANCE.clearScoreMultiplier) : state.score;
+    return { score, play_seconds: Math.min(event.maxSeconds, state.elapsed), is_clear: isClear, state };
   }
 
   snapshot() {

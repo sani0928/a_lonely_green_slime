@@ -1,3 +1,5 @@
+import { BALANCE } from "../core/balance.js";
+
 /** 픽셀 시트 엔티티 인덱스·방향·스케일 매핑. */
 // Sheet layout (from assets/sprites/player_and_monsters_sheet_making.py):
 // - Sheet size: 1024x1024
@@ -107,16 +109,7 @@ export function getDirIndexFromVector(dx, dy, fallbackDirIndex = 4) {
 // These are tuned to keep collision feeling close to the previous
 // shape-based visuals while clearly distinguishing weak/mid/strong.
 export function getScaleForSize(size) {
-  switch (size) {
-    case "small":
-      return 0.45;
-    case "large":
-      return 0.65;
-    case "player":
-      return 0.5;
-    case "medium":
-    default:
-      return 0.55;
-  }
+  const { entityScales } = BALANCE.modes.regular;
+  return Object.hasOwn(entityScales, size) ? entityScales[size] : entityScales.medium;
 }
 

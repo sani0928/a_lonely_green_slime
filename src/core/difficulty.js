@@ -1,4 +1,8 @@
 import {
+  ATTACK_UPGRADE_MAX,
+  BALANCE,
+  CELL_BASE_COUNT,
+  CELL_MAX_COUNT,
   ENDLESS_CAP_MAX,
   ENDLESS_CAP_STEP,
   ENDLESS_CAP_STEP_SEC,
@@ -10,7 +14,17 @@ import {
   PHASE_ENEMY_CAP_P3,
   PHASE_SPAWN_DELAY_MAX,
   PHASE_SPAWN_DELAY_MIN,
-} from "../config/constants.js";
+} from "./balance.js";
+
+const { difficulty } = BALANCE;
+
+export function equivalentAttackUpgrades(attackCount, cellCount, baseCellCount = CELL_BASE_COUNT) {
+  return attackCount + Math.max(0, cellCount - baseCellCount) * difficulty.cellAttackEquivalence;
+}
+
+export function maxEquivalentAttackUpgrades(attackMax = ATTACK_UPGRADE_MAX, cellMax = CELL_MAX_COUNT, baseCellCount = CELL_BASE_COUNT) {
+  return Math.max(1, equivalentAttackUpgrades(attackMax, cellMax, baseCellCount));
+}
 
 export function phaseAt(elapsedSeconds) {
   if (elapsedSeconds >= PHASE3_START_SEC) return 3;
@@ -27,10 +41,10 @@ export function maxActiveEnemiesAt(elapsedSeconds) {
 }
 
 export function pickTier(random, kills) {
-  const progress = Math.min(1, Math.max(0, kills / 600));
-  const weak = 1 - 0.8 * progress;
-  const mid = 0.5 * progress;
-  const strong = 0.3 * progress;
+  const progress = Math.min(1, Math.max(0, kills / difficulty.tierProgressKills));
+  const weak = 1 - difficulty.weakTierDrop * progress;
+  const mid = difficulty.midTierEnd * progress;
+  const strong = difficulty.strongTierEnd * progress;
   let roll = random() * (weak + mid + strong);
   if (roll < weak) return "weak";
   roll -= weak;
@@ -48,7 +62,7 @@ export function difficultyProfileAt(elapsedSeconds, strength = 0) {
   const horizon = Math.max(1, ENDLESS_START_SEC);
   const timeProgress = Math.min(elapsed, horizon) / horizon;
   const endlessMinutes = Math.max(0, elapsed - ENDLESS_START_SEC) / 60;
-  const pressure = Math.min(1, Math.max(0, timeProgress * 0.8 + Math.max(0, Math.min(1, strength)) * 0.2 + Math.min(0.08, endlessMinutes * 0.008)));
+  const pressure = Math.min(1, Math.max(0, timeProgress * difficulty.timePressureWeight + Math.max(0, Math.min(1, strength)) * difficulty.strengthPressureWeight + Math.min(difficulty.endlessPressureCap, endlessMinutes * difficulty.endlessPressurePerMinute)));
   const maxDelay = PHASE_SPAWN_DELAY_MAX[phase] ?? PHASE_SPAWN_DELAY_MAX[1];
   const minDelay = PHASE_SPAWN_DELAY_MIN[phase] ?? PHASE_SPAWN_DELAY_MIN[1];
   return {

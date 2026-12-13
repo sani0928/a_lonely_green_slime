@@ -6,7 +6,7 @@ import {
   BOSS_REWARD_BASE,
   BOSS_REWARD_PER_SPAWN,
   BOSS_SCALING_GROUP_SIZE,
-} from "../config/constants.js";
+} from "./balance.js";
 
 export function bossHpAt(spawnOrdinal) {
   const ordinal = Math.max(1, spawnOrdinal | 0);
