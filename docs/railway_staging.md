@@ -1,5 +1,7 @@
 # Railway Staging Environment
 
+> 이 문서는 별도 staging 환경의 과거 절차입니다. 현재 develop 구축과 운영 전환은 [Railway 프런트 배포 절차](railway_frontend.md)를 따릅니다. develop에서는 환경 복제나 운영 데이터 연결을 하지 않습니다.
+
 `staging`은 운영과 분리된 통합 테스트 환경이다. 테스트 실행 기록, Redis 세션, Google OAuth 세션은 운영 환경과 절대로 공유하지 않는다.
 
 ## 한 번만 생성할 구성
@@ -57,7 +59,7 @@ Railway에서 환경을 복제하면 DB와 네트워크도 새 환경으로 분�
 
 ### Staging 프런트 빌드
 
-정적 프런트를 staging으로 별도 빌드할 때 다음 빌드 변수를 설정한다. 이 값이 없으면 기존 운영 API 주소를 사용하므로 반드시 추가한다.
+별도 staging에서 Vite를 직접 빌드할 때 다음 변수를 설정한다. 운영 호스트 이외에는 운영 API 기본값이 없으며 Railway 프런트 이미지는 develop과 production만 지원한다.
 
 | 변수 | 값 |
 | --- | --- |
