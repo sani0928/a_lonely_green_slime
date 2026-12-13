@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from django.contrib.auth import get_user_model
 from django.core.cache import caches
+from django.core.exceptions import ImproperlyConfigured
 from django.db import OperationalError, connection
 from django.test import Client, TestCase, TransactionTestCase, override_settings
 from django.utils import timezone as django_timezone
@@ -684,6 +685,35 @@ class ScoreRunApiTests(TestCase):
 
         self.assertEqual((replay.status_code, replay.json()), (201, first.json()))
         self.assertEqual((outdated.status_code, outdated.json()), (400, {"code": "client_outdated"}))
+
+    def test_invalid_minimum_version_only_blocks_new_owned_submissions(self):
+        run = create_run(self.credential)
+        first = self.submit(run)
+        self.assertEqual(first.status_code, 201)
+        other, _ = create_device(Player.objects.create(public_tag="SCORE2"))
+        foreign = create_run(other)
+        fresh = create_run(self.credential)
+
+        with self.settings(SCORES_MIN_CLIENT_VERSION="broken"):
+            with self.subTest("replay"):
+                replay = self.submit(run)
+                self.assertEqual((replay.status_code, replay.json()), (201, first.json()))
+            with self.subTest("conflict"):
+                conflict = self.submit(run, score_submission(run.pk, 121))
+                self.assertEqual((conflict.status_code, conflict.json()), (409, {"code": "run_already_submitted"}))
+            for run_id in (foreign.pk, uuid4()):
+                with self.subTest(run_id=run_id):
+                    response = self.post(
+                        submission_url(run_id), score_submission(run_id), HTTP_X_CSRFTOKEN=self.csrf
+                    )
+                    self.assertEqual((response.status_code, response.json()), (404, {"code": "run_not_found"}))
+            with self.assertRaisesMessage(ImproperlyConfigured, "SCORES_MIN_CLIENT_VERSION"):
+                self.submit(fresh)
+
+        fresh.refresh_from_db()
+        self.assertEqual(fresh.status, ScoreRun.Status.ISSUED)
+        self.assertIsNone(fresh.receipt_body)
+        self.assertEqual(ScoreAttempt.objects.get().run_id, run.pk)
 
     def test_replay_after_a_day_does_not_refresh_but_fresh_submission_does(self):
         run = create_run(self.credential)

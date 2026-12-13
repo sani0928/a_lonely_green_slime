@@ -107,14 +107,12 @@ def submit_score_run(run_id, player, submission) -> SubmissionResult:
     digest = sha256(encoded.encode("utf-8")).hexdigest()
     owned_run = ScoreRun.objects.filter(pk=run_id, player=player)
     minimum = _version_parts(settings.SCORES_MIN_CLIENT_VERSION)
-    if minimum is None:
-        raise ImproperlyConfigured("SCORES_MIN_CLIENT_VERSION must be a dotted numeric version.")
 
     # Make the claim the first SQL statement. Two deferred SQLite transactions
     # cannot both upgrade a shared read lock to a writer, even with a busy timeout.
     now = timezone.now()
     consumed = 0
-    if _version_parts(submission["client_version"]) >= minimum:
+    if minimum is not None and _version_parts(submission["client_version"]) >= minimum:
         consumed = owned_run.filter(status=ScoreRun.Status.ISSUED).update(
             status=Case(
                 When(expires_at__lte=now, then=Value(ScoreRun.Status.REJECTED)),
@@ -130,10 +128,12 @@ def submit_score_run(run_id, player, submission) -> SubmissionResult:
     if run is None:
         return SubmissionResult(404, {"code": "run_not_found"})
     if not consumed:
-        # A higher minimum version must not invalidate an earlier receipt.
-        if run.status == ScoreRun.Status.ISSUED:
-            return SubmissionResult(400, {"code": "client_outdated"})
-        return _replay_or_conflict(run, digest)
+        # Only a new submission needs the current minimum version.
+        if run.status != ScoreRun.Status.ISSUED:
+            return _replay_or_conflict(run, digest)
+        if minimum is None:
+            raise ImproperlyConfigured("SCORES_MIN_CLIENT_VERSION must be a dotted numeric version.")
+        return SubmissionResult(400, {"code": "client_outdated"})
 
     receipt = {
         "player_id": str(player.pk),
