@@ -210,6 +210,7 @@ D3의 추천은 **쿠키 + 명시적 CSRF 토큰 전달**이다.
    - **새 경로는 별도 URL이다.** 인증 제출은 `POST /api/scores/runs/<run_id>/submit/`로 하고, 기존 `POST /api/scores/`는 **레거시 전용**으로 남긴다. 레거시 엔드포인트는 인증 클래스를 붙이지 않아(`authentication_classes=[]`) `als_player` 쿠키를 읽지도 쓰지도 않고, 항상 `run=null`, `player=null` 레거시 행만 만든다. Player 권한을 전혀 쓰지 않으므로 CSRF 대상이 아니며, 지금처럼 CSRF 헤더 없는 구 번들 요청을 받는다.
    - **fallback 금지.** 새 경로 엔드포인트에서 자격 증명 실패(401)나 CSRF 실패(403 `csrf_failed`)가 나면 그대로 거절하고, 레거시 쓰기로 내려보내지 않는다. 레거시 엔드포인트도 요청에 쿠키나 `run_id`가 있다고 새 경로로 보내지 않는다.
    - CSRF 실패는 API 범위에서 JSON 403 `{"code": "csrf_failed"}`로 응답한다(`CSRF_FAILURE_VIEW` 또는 API 전용 처리).
+   - PR 5 클라이언트는 이름 변경과 run 발급 요청 본문에 확인한 Player의 `expected_player_id`를 보내고 CSRF 재시도에도 같은 값을 유지한다. 서버는 쿠키로 인증한 뒤 이 값이 주어진 경우에만 대조한다. 불일치하면 이름·이력·변경 한도와 run을 그대로 두고 409 `player_changed`를 반환한다. 메뉴는 새 프로필을 보여 주고 다시 확인받는다. 이 필드를 생략한 기존 클라이언트도 쿠키 인증과 CSRF 검사를 거친다.
 4. 대안: API를 프론트와 같은 출처(예: Vercel rewrite로 `/api/*` 프록시)에 두면 쿠키에서 토큰을 읽을 수 있다. 인프라 변경이라 1차 추천은 위 토큰 엔드포인트.
 5. 검증(PR 2 완료 조건): 운영과 같은 두 호스트 구도의 스테이징에서 새 브라우저 첫 발급, `PATCH /api/players/me/`, 허용되지 않은 `Origin`의 POST 거부, CSRF 헤더 없는 POST 거부.
 

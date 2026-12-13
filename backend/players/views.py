@@ -101,10 +101,15 @@ class PublicTagUnavailable(APIException):
     status_code = status.HTTP_503_SERVICE_UNAVAILABLE
 
 
+class PlayerChanged(APIException):
+    status_code = status.HTTP_409_CONFLICT
+
+
 class PlayerAPIView(APIView):
     authentication_classes = (PlayerCredentialAuthentication,)
     renderer_classes = (JSONRenderer,)
     paused_methods = ()
+    check_player_methods = ()
     requires_new_path = False
     refresh_credential_on_success = True
 
@@ -120,6 +125,16 @@ class PlayerAPIView(APIView):
     @method_decorator(csrf_protect)
     def csrf_dispatch(self, request, *args, **kwargs):
         return super().dispatch(request, *args, **kwargs)
+
+    def check_permissions(self, request):
+        super().check_permissions(request)
+        if request.method in self.check_player_methods:
+            # Optional precondition for newer clients. Authentication has already
+            # resolved the cookie, and no throttle or write has run yet.
+            data = request.data
+            if isinstance(data, Mapping) and "expected_player_id" in data:
+                if data["expected_player_id"] != str(request.user.pk):
+                    raise PlayerChanged({"code": "player_changed"})
 
     def handle_exception(self, exc):
         response = super().handle_exception(exc)
@@ -183,6 +198,7 @@ class PlayerCreateView(PlayerAPIView):
 
 class PlayerMeView(PlayerAPIView):
     paused_methods = ("PATCH",)
+    check_player_methods = ("PATCH",)
 
     def get(self, request):
         return Response(player_data(request.user))

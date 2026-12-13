@@ -67,9 +67,11 @@ export default class GameScene extends Phaser.Scene {
     preloadGame(this);
   }
 
-  beginRanking() {
+  beginRanking(data = {}) {
     if (this.serverControlled) return;
-    const round = ranking.start();
+    // Phaser can reuse scene data on restart. Consume the menu's run once.
+    const round = data.scoreRound ? Promise.resolve(data.scoreRound) : ranking.start();
+    delete data.scoreRound;
     this.scoreRound = round;
     this.scoreName = "";
     this.events.once("shutdown", () => { this.scoreRound = null; });
@@ -117,7 +119,7 @@ export default class GameScene extends Phaser.Scene {
     this.clearAchievedAtSec = null;
     this.clearAchievedAnnounced = false;
     this.elapsedTime = runState.elapsedTime;
-    this.beginRanking();
+    this.beginRanking(data);
     this.playLogStartedAt = new Date().toISOString();
     this.playLogStats = {
       contactHits: 0,

@@ -173,6 +173,7 @@ class ScoreRunAPIView(PlayerAPIView):
 
 class ScoreRunIssueView(ScoreRunAPIView):
     throttle_classes = (ScoreRunIssueThrottle,)
+    check_player_methods = ("POST",)
 
     def post(self, request):
         issued_at = timezone.now()

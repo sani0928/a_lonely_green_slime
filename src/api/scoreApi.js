@@ -123,6 +123,10 @@ export function createRankingClient() {
     return prepare(signal);
   }
 
+  function playerChanged(error) {
+    return error.status === 409 && error.code === "player_changed";
+  }
+
   async function rename(profile, name) {
     if (profile.mode === "player" && profile.player.display_name !== name) {
       const latest = await recheck();
@@ -130,24 +134,36 @@ export function createRankingClient() {
           latest.player.display_name !== profile.player.display_name) {
         return { replacement: latest };
       }
-      profile.player = await write("/api/players/me/", JSON.stringify({ display_name: name }), {
-        method: "PATCH", auth: latest.auth,
-      });
+      const body = JSON.stringify({ display_name: name, expected_player_id: profile.player.player_id });
+      try {
+        const updated = await write("/api/players/me/", body, { method: "PATCH", auth: latest.auth });
+        if (updated.player_id !== profile.player.player_id) return { replacement: await recheck() };
+        profile.player = updated;
+      } catch (error) {
+        if (playerChanged(error)) return { replacement: await recheck() };
+        throw error;
+      }
     }
     return {};
   }
 
-  async function start() {
+  async function start(expectedPlayer) {
     // A restart can require initialization as well as issuance. Bound both
     // together so play cannot get ahead of the server's five-second tolerance.
     const signal = AbortSignal.timeout?.(5000);
     const profile = await recheck(signal);
     if (profile.mode !== "player") return profile;
+    if (expectedPlayer && (profile.player.player_id !== expectedPlayer.player_id ||
+        profile.player.display_name !== expectedPlayer.display_name)) {
+      return { mode: "unavailable", replacement: profile };
+    }
     try {
-      const run = await write("/api/scores/runs/", "{}", { auth: profile.auth, signal });
+      const body = JSON.stringify({ expected_player_id: profile.player.player_id });
+      const run = await write("/api/scores/runs/", body, { auth: profile.auth, signal });
       if (!run.run_id) throw new Error("Missing score run");
       return { ...profile, run };
     } catch (error) {
+      if (playerChanged(error)) return { mode: "unavailable", error, replacement: await recheck() };
       return { mode: "unavailable", error };
     }
   }

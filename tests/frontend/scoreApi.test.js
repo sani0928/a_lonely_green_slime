@@ -385,7 +385,7 @@ test("a nickname edited against an old profile cannot overwrite the replacement 
   const replacement = { player_id: "two", display_name: "Other", public_tag: "OTHER2" };
   const calls = api(t, [enabled, player, enabled, replacement, enabled, replacement, issued]);
   const games = [];
-  showNicknameOverlay({ scene: {}, startGameWithMenuFade: () => games.push(ranking.start()) });
+  showNicknameOverlay({ scene: {}, startGameWithMenuFade: data => games.push(data.scoreRound) });
   await tick();
   const confirm = els["nickname-overlay-confirm"].onclick;
   els["nickname-overlay-input"].value = "Old edit";
@@ -394,9 +394,48 @@ test("a nickname edited against an old profile cannot overwrite the replacement 
   assert.equal(els["nickname-overlay-input"].value, replacement.display_name);
   assert.equal(els["nickname-overlay-error"].textContent, "overlay.profileChanged");
   await confirm();
-  assert.deepEqual((await games[0]).player, replacement);
+  assert.deepEqual(games[0].player, replacement);
   assert.deepEqual(calls.map(c => c.path), [csrf, me, csrf, me, csrf, me, runs]);
 });
+
+for (const stage of ["before unchanged confirmation", "after PATCH", "PATCH retry", "run retry"]) {
+  test(`cookie swap ${stage} requires a fresh confirmation before starting`, async t => {
+    const els = fakeDocument(t);
+    const replacement = { player_id: "two", display_name: "Other", public_tag: "OTHER2" };
+    const retry = [failure(403, "csrf_failed"), { ...enabled, csrf_token: "rotated" },
+      failure(409, "player_changed")];
+    const rename = stage === "after PATCH" || stage === "PATCH retry";
+    const replies = [enabled, player];
+    if (stage === "after PATCH") replies.push(enabled, player, { ...player, display_name: "Edited" });
+    if (stage.endsWith("retry")) replies.push(enabled, player, ...retry);
+    const calls = api(t, [...replies, enabled, replacement, enabled, replacement, issued]);
+    const games = [];
+    showNicknameOverlay({ scene: {}, startGameWithMenuFade: data => games.push(data.scoreRound) });
+    await tick();
+    const confirm = els["nickname-overlay-confirm"].onclick;
+    if (rename) els["nickname-overlay-input"].value = "Edited";
+    await Promise.all([confirm(), confirm()]);
+    assert.equal(games.length, 0);
+    assert.equal(els["nickname-overlay-input"].value, replacement.display_name);
+    assert.equal(els["nickname-overlay-error"].textContent, "overlay.profileChanged");
+    const writes = calls.filter(c => ["PATCH", "POST"].includes(c.method));
+    assert.deepEqual(writes.map(c => c.path), {
+      "before unchanged confirmation": [], "after PATCH": [me],
+      "PATCH retry": [me, me], "run retry": [runs, runs],
+    }[stage]);
+    for (const write of writes) assert.equal(JSON.parse(write.body).expected_player_id, player.player_id);
+    if (stage.endsWith("retry")) {
+      assert.equal(writes[0].body, writes[1].body);
+      assert.equal(writes[1].headers["X-CSRFToken"], "rotated");
+    }
+    await confirm();
+    assert.equal(games.length, 1);
+    assert.deepEqual(games[0].player, replacement);
+    assert.deepEqual(games[0].run, issued);
+    assert.equal(calls.at(-1).path, runs);
+    assert.deepEqual(JSON.parse(calls.at(-1).body), { expected_player_id: replacement.player_id });
+  });
+}
 
 test("menu PATCH shows the fixed tag and restart gets a fresh run despite late first receipt", async t => {
   const timers = createManualTimers();
@@ -410,8 +449,12 @@ test("menu PATCH shows the fixed tag and restart gets a fresh run despite late f
   const calls = api(t, [enabled, player, enabled, player, updated, enabled, updated, issued, late.promise, enabled, updated,
     { run_id: "second" }, { ...updated, run_status: "flagged" }, []]);
   const scene = Object.assign(new GameScene(), { events: { once() {} } });
-  setupOverlayCallbacks({ scene: { stop() {}, start: () => scene.beginRanking() } });
-  showNicknameOverlay({ scene: {}, startGameWithMenuFade: () => scene.beginRanking() });
+  let sceneData;
+  setupOverlayCallbacks({ scene: { stop() {}, start: () => scene.beginRanking(sceneData) } });
+  showNicknameOverlay({ scene: {}, startGameWithMenuFade: data => {
+    sceneData = data;
+    scene.beginRanking(data);
+  } });
   await tick();
   assert.equal(els["nickname-overlay-input"].value, "Player");
   assert.equal(playerLabel(player), "Player #SLIME1");
@@ -419,7 +462,7 @@ test("menu PATCH shows the fixed tag and restart gets a fresh run despite late f
   await els["nickname-overlay-confirm"].onclick();
   const patch = calls.find(c => c.method === "PATCH");
   assert.equal(patch.headers["X-CSRFToken"], "masked");
-  assert.deepEqual(JSON.parse(patch.body), { display_name: "초록" });
+  assert.deepEqual(JSON.parse(patch.body), { display_name: "초록", expected_player_id: player.player_id });
   const clear = { ...result, isClear: true, baseScore: 100, score: 150 };
   const first = window.showGameOverOverlay(clear, ranking.submit(scene.scoreRound, clear));
   await tick();

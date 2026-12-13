@@ -114,6 +114,7 @@ export function showNicknameOverlay(scene) {
   let closed = false;
   let saving = false;
   let profile;
+  let displayedPlayer;
   if (input) input.disabled = true;
   if (confirmBtn) confirmBtn.disabled = true;
   if (descEl) descEl.textContent = t("overlay.checkingPlayer");
@@ -121,6 +122,7 @@ export function showNicknameOverlay(scene) {
     if (closed) return;
     profile = value;
     const player = profile.player;
+    if (player) displayedPlayer = player;
     if (descEl) {
       const unavailableKey = profile.error ? "overlay.recheckOnPlay" : "overlay.unrecorded";
       descEl.textContent = player
@@ -157,22 +159,7 @@ export function showNicknameOverlay(scene) {
 
   async function handleConfirm() {
     if (closed || saving || !profile) return;
-    if (!input) {
-      currentNicknameForSubmit = "";
-      if (scene && scene.sound && scene.sound.play) {
-        try {
-          scene.sound.play("sfx_play", { volume: 0.5 });
-        } catch (_) {}
-      }
-      closeOverlay({ reenableMenu: false });
-      if (typeof scene.startGameWithMenuFade === "function") {
-        scene.startGameWithMenuFade({ nicknameForSubmit: "" });
-      } else {
-        scene.scene.start("MainScene", { nicknameForSubmit: "" });
-      }
-      return;
-    }
-    const raw = input.value || "";
+    const raw = input?.value ?? profile.player?.display_name ?? "";
     const result = profile.mode === "legacy" ? validateNickname(raw)
       : { ok: true, nickname: raw.trim() || "Player" };
     if (!result.ok) {
@@ -192,36 +179,39 @@ export function showNicknameOverlay(scene) {
       return;
     }
 
-    if (profile.mode === "player") {
-      saving = true;
-      input.disabled = true;
-      if (confirmBtn) confirmBtn.disabled = true;
-      try {
-        const { replacement } = await ranking.rename(profile, result.nickname);
-        if (closed) return;
-        if (replacement) {
-          // Never apply a name typed for a different cookie or a stale profile.
-          saving = false;
-          showProfile(replacement);
-          if (errorEl) errorEl.textContent = t(replacement.error ? "overlay.renameFailed" : "overlay.profileChanged");
-          return;
-        }
-      } catch (error) {
-        if (closed) return;
-        if (error.status === 400 || error.status === 429) {
-          if (errorEl) errorEl.textContent = t(error.status === 429
-            ? "overlay.renameLimited" : "overlay.invalidName");
-          saving = false;
-          input.disabled = false;
-          if (confirmBtn) confirmBtn.disabled = false;
-          input.focus();
-          return;
-        }
+    saving = true;
+    if (input) input.disabled = true;
+    if (confirmBtn) confirmBtn.disabled = true;
+    if (errorEl) errorEl.textContent = "";
+    let round;
+    try {
+      const { replacement } = await ranking.rename(profile, result.nickname);
+      if (closed) return;
+      // Keep the menu open until issuance checks the same identity, even
+      // when the name was unchanged or the cookie changed after PATCH.
+      if (!replacement) round = await ranking.start(profile.player ?? displayedPlayer);
+      if (closed) return;
+      const changed = replacement ?? round.replacement;
+      if (changed) {
         saving = false;
-        showProfile({ mode: "unavailable", error });
-        if (errorEl) errorEl.textContent = t("overlay.renameFailed");
+        showProfile(changed);
+        if (errorEl) errorEl.textContent = t("overlay.profileChanged");
         return;
       }
+    } catch (error) {
+      if (closed) return;
+      saving = false;
+      if (error.status === 400 || error.status === 429) {
+        if (errorEl) errorEl.textContent = t(error.status === 429
+          ? "overlay.renameLimited" : "overlay.invalidName");
+        if (input) input.disabled = false;
+        if (confirmBtn) confirmBtn.disabled = false;
+        input?.focus();
+      } else {
+        showProfile({ mode: "unavailable", error });
+        if (errorEl) errorEl.textContent = t("overlay.renameFailed");
+      }
+      return;
     }
     // Keep a tagged Player label out of legacy writes after a flag change.
     currentNicknameForSubmit = profile.mode === "legacy" ? result.nickname : "";
@@ -235,10 +225,11 @@ export function showNicknameOverlay(scene) {
       } catch (_) {}
     }
     closeOverlay({ reenableMenu: false });
+    const data = { nicknameForSubmit: currentNicknameForSubmit, scoreRound: round };
     if (typeof scene.startGameWithMenuFade === "function") {
-      scene.startGameWithMenuFade({ nicknameForSubmit: currentNicknameForSubmit });
+      scene.startGameWithMenuFade(data);
     } else {
-      scene.scene.start("MainScene", { nicknameForSubmit: currentNicknameForSubmit });
+      scene.scene.start("MainScene", data);
     }
   }
 
