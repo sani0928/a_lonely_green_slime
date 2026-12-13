@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 
 import { EventGameCore } from "../../event-server/game-core.js";
 import { hashCanonicalV1 } from "./canonical.js";
@@ -6,6 +7,7 @@ import { hashCanonicalV1 } from "./canonical.js";
 const INTERNAL_REASONS = ["dead", "core_cap"];
 const EXTERNAL_REASONS = ["wallclock", "reconnect_expired", "second_disconnect", "abandoned"];
 const EVENT_MAX_SECONDS = 3600;
+const TRACE_INTERVAL = 4;
 
 function decodeInput(mask) {
   return {
@@ -86,7 +88,7 @@ export function replayEvent(record, { stopAt, checkpointAt, onStep } = {}) {
     }
   }
 
-  onStep?.(core);
+  onStep?.(core, 0);
   for (let step = 1; step <= finalStep; step += 1) {
     assert.equal(core.finished, false, `Core finished at step ${step - 1} before target ${finalStep}`);
     applyCommands(step - 1);
@@ -100,7 +102,7 @@ export function replayEvent(record, { stopAt, checkpointAt, onStep } = {}) {
     }
     if (inputs[inputIndex]?.[0] === step) core.setInput(decodeInput(inputs[inputIndex++][1]));
     core.tick();
-    onStep?.(core);
+    onStep?.(core, step);
   }
 
   // Capture the internal cause before final-boundary commands can change HP.
@@ -120,23 +122,33 @@ export function replayEvent(record, { stopAt, checkpointAt, onStep } = {}) {
 }
 
 export function replayGolden({ record, stopAt, checkpointAt, expect }) {
-  function verify({ core, commandResults, initialRandomState }) {
+  function run(restoreAt) {
+    const trace = createHash("sha256");
+    const result = replayEvent(record, {
+      stopAt,
+      checkpointAt: restoreAt,
+      onStep(core, step) {
+        if (step % TRACE_INTERVAL === 0) trace.update(hashCanonicalV1(core), "hex");
+      },
+    });
+    const { core, commandResults, initialRandomState } = result;
     assert.equal(core.player.hp > 0, expect.survived, "Survived to target step");
     assert.deepEqual(commandResults, expect.commands, "Commands applied at recorded boundaries");
     if (expect.initialRandomState !== undefined) {
       assert.equal(initialRandomState, expect.initialRandomState, "RNG state after v1 restore");
     }
-    return hashCanonicalV1(core);
+    const hash = hashCanonicalV1(core);
+    // Include the final boundary after applying any commands and end reason.
+    return { ...result, hashes: { hash, traceHash: trace.update(hash, "hex").digest("hex") } };
   }
 
-  const uninterrupted = replayEvent(record, { stopAt });
-  const hash = verify(uninterrupted);
+  const uninterrupted = run();
   if (checkpointAt !== undefined) {
-    const restored = replayEvent(record, { stopAt, checkpointAt });
+    const restored = run(checkpointAt);
     assert.equal(restored.restoredAt, checkpointAt, "Restored at the requested checkpoint boundary");
-    assert.equal(verify(restored), hash, "Canonical state after checkpoint round trip");
+    assert.deepEqual(restored.hashes, uninterrupted.hashes, "Canonical trace and state after checkpoint round trip");
     assert.deepEqual(JSON.parse(restored.core.serializeCheckpoint()), JSON.parse(uninterrupted.core.serializeCheckpoint()),
       "Raw checkpoint after continuing the restored game");
   }
-  return hash;
+  return uninterrupted.hashes;
 }

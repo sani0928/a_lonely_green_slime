@@ -158,5 +158,6 @@
     "commands": [],
     "initialRandomState": -889275714
   },
-  "hash": "baaaf7d3a2ad2330cefe68a7d9df57b649b41e3b4fee53213b2650a386160938"
+  "hash": "baaaf7d3a2ad2330cefe68a7d9df57b649b41e3b4fee53213b2650a386160938",
+  "traceHash": "049382f7976e59aadd63258e1967adb79692639820595361d2826e5174b8d159"
 }

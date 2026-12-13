@@ -16,5 +16,6 @@
     "survived": true,
     "commands": []
   },
-  "hash": "f2babccc2e340febb0a209c1581c33b99c0b433593b07dc4959e4494e621bdd9"
+  "hash": "f2babccc2e340febb0a209c1581c33b99c0b433593b07dc4959e4494e621bdd9",
+  "traceHash": "b850d3b9a47b261bfe984ecc6c4974b9cb0e2c840f1585f05d11b2e67b593726"
 }

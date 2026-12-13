@@ -10,10 +10,12 @@ const updates = [];
 for (const name of files) {
   const path = new URL(name, directory);
   const fixture = JSON.parse(await readFile(path, "utf8"));
-  updates.push({ name, path, fixture, hash: replayGolden(fixture) });
+  updates.push({ name, path, fixture, ...replayGolden(fixture) });
 }
 
-for (const { name, path, fixture, hash } of updates) {
-  if (fixture.hash !== hash) await writeFile(path, `${JSON.stringify({ ...fixture, hash }, null, 2)}\n`, "utf8");
-  console.log(`${name} ${hash}`);
+for (const { name, path, fixture, hash, traceHash } of updates) {
+  if (fixture.hash !== hash || fixture.traceHash !== traceHash) {
+    await writeFile(path, `${JSON.stringify({ ...fixture, hash, traceHash }, null, 2)}\n`, "utf8");
+  }
+  console.log(`${name} ${hash} ${traceHash}`);
 }

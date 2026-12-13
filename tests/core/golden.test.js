@@ -14,7 +14,9 @@ const fixtures = new Map(readdirSync(directory).filter((name) => name.endsWith("
 
 for (const [name, fixture] of fixtures) {
   test(`event golden ${name}`, () => {
-    assert.equal(replayGolden(fixture), fixture.hash, `Canonical v1 hash for ${name}`);
+    const { hash, traceHash } = replayGolden(fixture);
+    assert.equal(hash, fixture.hash, `Canonical v1 hash for ${name}`);
+    assert.equal(traceHash, fixture.traceHash, `Canonical v1 trace hash for ${name}`);
   });
 }
 
