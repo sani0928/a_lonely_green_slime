@@ -158,6 +158,10 @@ SCORES_NEW_PATH_ENABLED = os.environ.get("SCORES_NEW_PATH_ENABLED", "0").lower()
 SCORES_WRITES_PAUSED = os.environ.get("SCORES_WRITES_PAUSED", "0").lower() in {"1", "on"}
 SCORES_LEADERBOARD_BY_PLAYER = os.environ.get("SCORES_LEADERBOARD_BY_PLAYER", "0").lower() in {"1", "on"}
 SCORES_MIN_CLIENT_VERSION = os.environ.get("SCORES_MIN_CLIENT_VERSION", "0.0.0")
+SCORE_CLEAR_TIME_SEC = int(os.environ.get("SCORE_CLEAR_TIME_SEC", "900"))
+SCORE_CLOCK_TOLERANCE_SEC = int(os.environ.get("SCORE_CLOCK_TOLERANCE_SEC", "5"))
+SCORE_BASE_ALLOWANCE = int(os.environ.get("SCORE_BASE_ALLOWANCE", "10000"))
+SCORE_MAX_PER_SECOND = int(os.environ.get("SCORE_MAX_PER_SECOND", "4000"))
 
 CACHES = {
     "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"},

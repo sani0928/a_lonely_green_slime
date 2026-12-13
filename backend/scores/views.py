@@ -12,10 +12,10 @@ from players.views import PlayerAPIView
 
 from .models import Score, ScoreAttempt, ScoreRun
 from .services import MAX_SUBMISSION_BYTES, InvalidSubmission, parse_submission, submit_score_run
+from .validation import RUN_LIFETIME
 
 
 PERIOD_DAYS = {"7d": 7, "30d": 30, "1y": 365}
-RUN_LIFETIME = timedelta(hours=6)
 
 
 def _generate_auto_player_nickname():

@@ -1,6 +1,7 @@
 import json
 import re
 from dataclasses import dataclass
+from datetime import timedelta
 from hashlib import sha256
 from sys import float_info
 from uuid import UUID
@@ -8,16 +9,21 @@ from uuid import UUID
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 from django.db import transaction
-from django.db.models import Case, Value, When
+from django.db.models import Value
 from django.db.models.functions import Greatest
 from django.utils import timezone
 
+from players.models import Player
+from playlogs.models import PlayLog
+
 from .models import Score, ScoreAttempt, ScoreRun
+from .validation import decision_evidence, decision_fields
 
 
 MAX_SUBMISSION_BYTES = 64 * 1024
 MAX_SCORE = 2**31 - 1
 CLIENT_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+FLAGGED_REVIEW_WINDOW = timedelta(days=14)
 
 
 class InvalidSubmission(ValueError):
@@ -76,6 +82,8 @@ def update_player_best(player, score, played_at):
         player=player, defaults={"score": score, "nickname": player.display_name}
     )
     if created:
+        # auto_now sets the creation time, even for a late moderator approval.
+        Score.objects.filter(pk=best.pk).update(last_played_at=played_at)
         return "created", best.score
 
     best_query = Score.objects.filter(pk=best.pk)
@@ -114,11 +122,7 @@ def submit_score_run(run_id, player, submission) -> SubmissionResult:
     consumed = 0
     if minimum is not None and _version_parts(submission["client_version"]) >= minimum:
         consumed = owned_run.filter(status=ScoreRun.Status.ISSUED).update(
-            status=Case(
-                When(expires_at__lte=now, then=Value(ScoreRun.Status.REJECTED)),
-                default=Value(ScoreRun.Status.ACCEPTED),
-            ),
-            reason_code=Case(When(expires_at__lte=now, then=Value("expired")), default=Value("")),
+            **decision_fields(submission, now),
             decided_at=now,
             request_digest=digest,
             client_version=submission["client_version"],
@@ -145,20 +149,60 @@ def submit_score_run(run_id, player, submission) -> SubmissionResult:
         "run_status": run.status,
     }
     if run.status == ScoreRun.Status.REJECTED:
-        receipt["code"] = "run_expired"
-        receipt_status = 410
+        expired = run.reason_code == "expired"
+        receipt["code"] = "run_expired" if expired else run.reason_code
+        receipt_status = 410 if expired else 422
     else:
         ScoreAttempt.objects.create(
             player=player,
             run=run,
-            status=ScoreAttempt.Status.ACCEPTED,
+            status=run.status,
             nickname=player.display_name,
             score=submission["score"],
             play_seconds=submission["play_seconds"],
         )
-        best_status, best_score = update_player_best(player, submission["score"], now)
-        receipt.update(status=best_status, score=best_score)
-        receipt_status = 201 if best_status == "created" else 200
+        if run.status == ScoreRun.Status.FLAGGED:
+            receipt["code"] = run.reason_code
+            receipt_status = 200
+        else:
+            best_status, best_score = update_player_best(player, submission["score"], now)
+            receipt.update(status=best_status, score=best_score)
+            receipt_status = 201 if best_status == "created" else 200
 
-    owned_run.update(receipt_status=receipt_status, receipt_body=receipt)
+    owned_run.update(
+        receipt_status=receipt_status, receipt_body=receipt,
+        evidence=decision_evidence(run, submission),
+    )
     return SubmissionResult(receipt_status, receipt)
+
+
+@transaction.atomic
+def review_flagged_run(run_id, *, approve, cutoff=None):
+    """Only the first moderator (or expiry job) can change this run."""
+    pending = ScoreRun.objects.filter(pk=run_id, status=ScoreRun.Status.FLAGGED)
+    # The deadline belongs in the same conditional UPDATE as the status check.
+    # At the boundary only the expiry job may decide, even if it runs late.
+    if cutoff is None:
+        pending = pending.filter(decided_at__gt=timezone.now() - FLAGGED_REVIEW_WINDOW)
+    else:
+        if approve:
+            raise ValueError("The expiry job can only reject flagged runs.")
+        pending = pending.filter(decided_at__lte=cutoff)
+    target = ScoreRun.Status.ACCEPTED if approve else ScoreRun.Status.REJECTED
+    if not pending.update(status=target):
+        return False
+
+    run = ScoreRun.objects.select_related("player").get(pk=run_id)
+    attempt = ScoreAttempt.objects.get(
+        run=run, player=run.player, status=ScoreAttempt.Status.FLAGGED
+    )
+    if approve:
+        attempt.status = ScoreAttempt.Status.ACCEPTED
+        attempt.save(update_fields=["status"])
+        update_player_best(run.player, attempt.score, attempt.played_at)
+    else:
+        PlayLog.objects.filter(score_run=run).delete()
+        attempt.delete()
+    if run.player.is_legacy:
+        Player.objects.filter(pk=run.player_id).update(legacy_modified=True)
+    return True

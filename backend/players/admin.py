@@ -1,4 +1,5 @@
 from django.contrib import admin
+from django.db import transaction
 from django.utils import timezone
 
 from .models import Player, PlayerCredential, PlayerNameChange
@@ -9,6 +10,17 @@ class PlayerAdmin(admin.ModelAdmin):
     list_display = ("public_tag", "display_name", "is_legacy", "is_banned", "last_seen_at")
     search_fields = ("public_tag", "display_name_norm")
     list_filter = ("is_legacy", "is_banned")
+    actions = ("ban_selected",)
+
+    def has_ban_permission(self, request):
+        return super().has_change_permission(request)
+
+    @admin.action(permissions=["ban"], description="Ban selected players")
+    @transaction.atomic
+    def ban_selected(self, request, queryset):
+        queryset.filter(is_legacy=True).update(legacy_modified=True)
+        count = queryset.filter(is_banned=False).update(is_banned=True)
+        self.message_user(request, f"Banned {count} players.")
 
     def has_add_permission(self, request):
         return False
@@ -37,8 +49,11 @@ class PlayerCredentialAdmin(admin.ModelAdmin):
         return False
 
     @admin.action(permissions=["change"], description="Revoke selected player credentials")
+    @transaction.atomic
     def revoke_selected(self, request, queryset):
-        count = queryset.filter(revoked_at__isnull=True).update(
+        active = queryset.filter(revoked_at__isnull=True)
+        Player.objects.filter(is_legacy=True, pk__in=active.values("player_id")).update(legacy_modified=True)
+        count = active.update(
             revoked_at=timezone.now(), revoke_reason="admin_revoked"
         )
         self.message_user(request, f"Revoked {count} player credentials.")
