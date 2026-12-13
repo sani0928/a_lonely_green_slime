@@ -1,16 +1,19 @@
 # 일반 게임·이벤트 게임 공통 엔진 설계
 
-- 상태: 초안 (설계만, 코드 변경 없음)
+- 상태: 초안 r2 (설계만, 코드 변경 없음). r1에 대한 교차 리뷰를 반영함. 반영 내역은 [부록 A](#부록-a-리뷰-반영-내역-r2)
 - 기준 커밋: `7ce1fdf` (master, 체크포인트 v1 복원 머지 이후)
-- 관련 문서: 랭킹 식별자 설계 문서(백엔드, 별도 PR에서 작성 중). 점수 제출 형식은 그 문서와 겹치므로 이 문서는 참조만 하고 결정은 [열린 질문](#7-열린-질문)으로 남긴다.
+- 관련 문서: 랭킹 식별자 설계 문서(백엔드, PR #6). 점수 제출 형식은 그 문서와 겹치므로 이 문서는 참조만 하고 결정은 [열린 질문](#7-열린-질문)으로 남긴다.
 
 ## 0. 요약
 
-- 지금은 같은 게임 규칙이 두 벌 있다. 일반 게임은 `src/scenes/GameScene.js`와 `src/systems/*`(Phaser 객체·Arcade 물리 위에서 동작)에, 이벤트 게임은 `event-server/game-core.js`(`EventGameCore`)에 있다. `src/core/*`에 공유 함수가 일부 있지만 일반 게임은 그중 일부만 쓰고, 스폰·전투·보상·보스·뱃지는 아직 따로 구현돼 있다.
-- 목표는 **Phaser와 무관하고 결정적인 시뮬레이션 코어 하나**(`src/core/sim/`)를 두는 것이다. 프런트(일반 게임)는 이 코어를 브라우저에서 고정 틱으로 돌리고, 이벤트 서버는 같은 코어를 서버에서 돌린다. 씬은 스냅샷을 그리고 코어 이벤트에 반응(소리·연출·HUD)하는 역할만 맡는다.
+- 지금은 같은 게임 규칙이 두 벌 있다. 일반 게임은 `src/scenes/GameScene.js`와 `src/systems/*`(Phaser 객체·Arcade 물리 위에서 동작)에, 이벤트 게임은 `event-server/game-core.js`(`EventGameCore`)에 있다. `src/core/*`에 공유 함수가 있지만 스폰·전투·보상·보스·뱃지는 따로 구현돼 있다.
+- 목표는 **Phaser와 무관하고 결정적인 시뮬레이션 코어 하나**(`src/core/sim/`)를 두는 것이다. 일반 게임은 이 코어를 브라우저에서 고정 틱으로 돌리고, 이벤트 서버는 같은 코어를 서버에서 돌린다. 씬은 스냅샷을 그리고 코어 이벤트에 반응(소리·연출·HUD)하는 역할만 맡는다.
+- 결정성의 범위는 **같은 런타임·같은 버전**(예: 같은 Node 버전, 같은 브라우저 엔진 버전)으로 한정한다. 엔진이 다른 환경 사이의 비트 단위 일치는 보장하지 않는다([2.2](#22-결정성-계약)).
 - 밸런스 수치는 `src/core/balance.js` 한 파일에 모은다. 이벤트 서버 Docker 이미지가 이미 `src/core/`를 복사하므로 빌드 설정을 바꿀 필요가 없다.
-- `random.js`의 상태 넘침은 `state = (state + 0x6d2b79f5) | 0`으로 고친다. 상태가 2^53 미만이면 기존 출력과 비트 단위로 같다. 그래서 **체크포인트 버전은 올리지 않고** v1을 읽을 때 `randomState`만 정규화한다. 체크포인트 v2는 코어에 정수 틱 같은 새 필드가 생기는 단계에서 v1→v2 마이그레이션과 함께 도입한다.
-- 구현은 PR 하나 크기의 단계 11개(S0~S10)로 나눈다. 모든 단계에서 “같은 시드 + 같은 입력 기록 → 같은 상태 해시”를 확인하는 골든 리플레이 테스트를 통과해야 한다.
+- `random.js`의 상태 넘침은 `state = (state + 0x6d2b79f5) | 0`으로 고친다. 덧셈 결과가 정확히 표현되는 동안(덧셈 직전 상태 ≤ 2^53 − 0x6d2b79f5)에는 기존 출력과 비트 단위로 같다. 체크포인트 형식은 바뀌지 않는다(v1 유지, 읽을 때 정규화).
+- 체크포인트 **읽기 버전과 쓰기 버전을 분리**한다. S3a는 v1·v2를 모두 읽되 v1만 쓰고, S3b에서 v2 쓰기를 켠다. v2 쓰기를 켠 뒤에는 S3a가 롤백 하한이 된다([4.4](#44-체크포인트-읽기쓰기롤백-계약)).
+- 동일성은 **원시 체크포인트 해시가 아니라 버전이 고정된 “비교 표현(canonical state)” 해시**로 확인한다([5.0](#50-모든-단계의-공통-규칙)).
+- 구현은 PR 하나 크기의 단계 15개(S0~S10, 일부는 a/b/c로 나눔)로 진행한다.
 
 ---
 
@@ -20,12 +23,13 @@
 
 | 영역 | 일반 게임 | 이벤트 게임 |
 |---|---|---|
-| 진입/루프 | `GameScene.update(time, delta)`: Phaser가 주는 가변 `delta`로 매 프레임 진행 | `event-server/server.js`: `setInterval(…, 50)`마다 `core.tick(0.05)` 호출(20Hz 고정 dt) |
+| 진입/루프 | `GameScene.update(time, delta)`: Phaser가 주는 가변 `delta`로 매 프레임 진행 | `event-server/server.js` `startGameClock`: `setInterval(…, 50)`마다 일시정지가 아니면 `core.tick(0.05)`(20Hz 고정 dt) |
 | 규칙 본체 | `src/systems/*` 12개 파일(약 5,000줄), Phaser 스프라이트의 `getData/setData`에 상태 저장 | `event-server/game-core.js` `EventGameCore`(303줄), 평범한 객체 배열에 상태 저장 |
-| 공유 함수 | `src/core/*` 중 `random`, `difficulty`, `movement.movementVector`, `cellRules`, `bossRules`, `runState`만 사용 | `src/core/*` 대부분 사용(`enemyRules.createEnemy/moveEnemies`, `collisionRules`, `upgradeRules` 등) |
+| 주요 공유 진입점 | `random`(`randomFrom`/`randomInt`), `difficulty`(`phaseAt`, `difficultyProfileAt`, `pickTier`), `movement.movementVector`, `cellRules`, `bossRules`, `runState` | `enemyRules.createEnemy/moveEnemies`, `collisionRules`, `cellRules`, `upgradeRules`, `difficulty`, `movement.moveWithinBounds`, `random.createSeededRandom` |
 | 렌더 | 같은 씬이 규칙과 렌더를 함께 처리 | `src/scenes/EventGameScene.js`가 `GameScene`을 상속하고 `serverControlled: true`로 로컬 물리·스폰을 멈춘 뒤 서버 스냅샷을 그림 |
-| 상수 | `src/config/constants.js`(게임플레이 값과 렌더 값이 섞여 있음) + 각 system 파일의 지역 상수(예: `magnetSystem.js`의 `BASE_RADIUS = 80`) | `constants.js` 일부 + `game-core.js`·`enemyRules.js` 안의 하드코딩 숫자(820, 420, 28, 20, 36, 280, 320, 450 …) |
-| 저장/복원 | 없음 | 체크포인트 v1: `serializeCheckpoint()` JSON → gzip(level 1) → Base64 → Redis(`EX 3900`) |
+| 상수 | `src/config/constants.js`(게임플레이 값과 렌더 값이 섞여 있음) + system 파일의 지역 상수(예: `magnetSystem.js`의 `BASE_RADIUS = 80`, `upgradeSystem.js`의 `CHAIN_ATTACK_MAX_HOPS = 2`) | `constants.js` 일부 + `game-core.js`·`enemyRules.js`의 하드코딩 숫자(820, 420, 28, 20, 36, 280, 320, 450, 강도 분모 3·30 …) |
+| 저장/복원 | 없음 | 체크포인트 v1: `serializeCheckpoint()` JSON → gzip(level 1) → Base64 → Redis 봉투(`stateGzip`, `EX 3900`, **저장할 때마다 TTL 갱신**) |
+| 종료 | HP 0 → `endGame` | 코어 종료(HP 0, 경과 3600초) **또는 서버 외부 종료**: 실제 시각 기준 60분(`startedAt + maxPlayMs`), 재접속 대기 만료, 두 번째 연결 끊김(`pauseUsed`가 이미 참) |
 
 ### 1.2 규칙별 비교
 
@@ -33,39 +37,43 @@
 
 | 규칙 | 일반 게임 (위치) | 이벤트 게임 (위치) | 차이 |
 |---|---|---|---|
-| **시간 진행** | `GameScene.update`: `elapsedTime += delta/1000`. 일시정지·업그레이드 선택 중에는 멈춤 | `tick`: `elapsed += 0.05`. **업그레이드 선택(`pendingChoice`) 중에도 계속 흐름.** 일시정지는 서버의 `game.paused` | 선택 중 시간 정지 여부가 다름. 일반은 가변 dt, 이벤트는 고정 dt |
-| **종료 조건** | HP 0. 시간 상한 없음 | HP 0 또는 60분(`MAX_SECONDS`) | 이벤트에만 60분 상한이 있음 |
-| **플레이어 이동** | `playerSystem.handleMovement`: `movementVector` + Arcade 속도. 속도는 `difficultySystem.updateDifficultyScaling`에서 계산하고 `runner` 뱃지 배수를 곱함 | `movement.moveWithinBounds`(`playerSpeedAt`) | 공식은 같음. 이벤트에는 뱃지 배수 없음. 일반은 물리 바디가 이동시킴(프레임 dt) |
-| **월드 경계** | `physics.world.setBounds` | `moveWithinBounds`에서 clamp | 같은 결과를 다른 방식으로 얻음 |
-| **적 스폰 주기** | Phaser `time.addEvent` 타이머, 매 프레임 `delay = profile.spawnDelaySeconds*1000`으로 갱신. 씬 시계 기준 | `spawnAccumulator`(게임 시간) 기반 `while` 루프 | 주기 공식(`difficultyProfileAt`)은 같음. 시계가 다름(Phaser 시간 vs 게임 시간) |
-| **스폰 수** | `1 + round(extraCap*pressure) + PHASE_SPAWN_AMOUNT_BONUS`. `extraCap = 4 * 뱃지 스폰 배수` | `1 + round(4*pressure) + (1/2/3)` | 뱃지 배수를 빼면 같음 |
-| **스폰 상한** | `maxActiveEnemiesAt * 뱃지 배수` | `maxActiveEnemiesAt` | 뱃지 배수 |
-| **스폰 위치** | `enemySystem.getRandomSpawnPosition`: **카메라 화면 가장자리 + 80px**(화면 크기에 따라 달라짐) | 플레이어 주변 원형 820~1240px | **다름.** 일반은 해상도에 따라 결과가 달라져 결정적이지 않음 |
-| **적 종류** | `pickSpawnType`: 티어 선택 + **슈터 상한·주기**(`SHOOTER_*`, `ENDLESS_SHOOTER_*`) | `createEnemy`: `TYPES_BY_TIER`에 슈터가 없음 | **이벤트에는 슈터가 생성되지 않음**(이동·사격 코드는 있으나 도달 불가) |
-| **적 HP** | `initializeEnemyStats`: 기본 + 난이도 + **엔드리스 5분마다 +3** | `createEnemy`: 기본 + 난이도 | 엔드리스 HP 보너스가 이벤트에 없음 |
-| **적 속도** | 스폰 시 `randomInt(min*speedFactor, max*speedFactor)`(정수, 그 시점 속도 계수를 고정) | 스폰 시 실수 랜덤(계수 없음), 매 틱 이동에서 `enemySpeedFactorAt` 곱함 | 계수 적용 시점과 정수화 여부가 다름 |
-| **적 이동/분리** | `moveEnemiesTowardsPlayer`: 공간 격자(64px)로 이웃 탐색 | `enemyRules.moveEnemies`: 전체 쌍 O(n²) 분리 | 탐색 방식과 합산 순서가 다름. 이벤트는 적 600마리에서 비용이 큼 |
-| **원거리 적 컬링** | `cullDistantEnemies`(2600px) | 없음 | 이벤트에 없음 |
-| **충돌 판정** | Arcade `physics.add.overlap` 11쌍. 바디 반지름은 크기별 12/14/20px | `overlaps(a, b, r)` 거리 판정, 적 접촉 28px, 탄 20px 고정 | 판정 반경과 방식이 다름 |
-| **피격/무적** | `playerSystem.applyPlayerDamage`(1.5초 무적, 일시정지 중 무적 정지) | `collisionRules.damagePlayer`(1.5초) | 공식은 같음. 일시정지 처리가 다름 |
-| **셀 공격** | `cellSystem.updateCellProjectiles` + `upgradeSystem.onBulletHitEnemy`: 피해 0.8~1.2배, **크리티컬·체인 뱃지, 넉백 0.12초** | `updateCellProjectiles`: 피해 0.8~1.2배. 넉백 없음 | 뱃지와 넉백이 이벤트에 없음 |
-| **셀 수** | 업그레이드 선택(`applyUpgrade` `cell_count`). `updateCellCountByKills`는 정의만 있고 호출되지 않음 | `upgradeRules.applyUpgradeChoice` | 같음. 일반 쪽 미사용 코드 정리 필요 |
-| **점수** | 처치 시 코인 생성, **코인을 주울 때** `modifyKillScore`(뱃지 1.5배/2배) 적용 후 가산 | 처치 시 `applyEnemyDamage`가 더한 점수를 다시 빼고 코인 생성, 주울 때 가산 | 기본 흐름은 같음. 이벤트에는 뱃지 배수 없음. 이벤트는 더했다 빼는 우회 구조 |
-| **코인** | 자석 80px/450px·s(강자석 뱃지), 수명(`updateCoinLifetime`), 생성 위치 ±4 랜덤 | 자석 80px/450px·s, 수명 없음, 위치 랜덤 없음 | 수명·뱃지·랜덤 지터 |
-| **파편(업그레이드 아이템)** | 처치 임계 `24 + floor(k/120)*6` × 뱃지 배수, 활성 파편 상한, 실패 시 임계 이월 | 같은 기본식, 배수·상한 없음 | 뱃지 배수와 상한 |
-| **업그레이드 선택지** | 셀/공격/HP + 뱃지 장착 UI + 파칭코 티켓 | 셀/공격/HP만 | 뱃지·파칭코 없음 |
-| **보스** | `bossSystem.js`(945줄): 처치 수 기반 등장, 패턴·탄·드랍(파칭코 티켓, 포션) | 없음 | 이벤트에 없음 |
-| **뱃지** | `badgeSystem.js`, 5분마다 슬롯 +1 | 없음(`badgeRules.js`는 있으나 코어가 쓰지 않음) | 이벤트에 없음 |
-| **페이즈** | `difficulty.phaseAt`(5분/10분). 시각 효과는 씬 | 같은 함수 | 같음 |
-| **난이도 압력** | `difficultySystem.getSpawnPressure` | `difficultyProfileAt` | 공식은 같음. 함수가 두 벌 |
-| **클리어 보너스** | `endGame`: 15분 이상이면 ×1.5 | `resultFromSnapshot`: ×1.5 | 같음 |
-| **난수** | `create()`에서 `authoritativeSeed`가 없으면 `Math.random`(현재 항상 이 경우). `compassSystem`은 `Math.random`을 직접 씀 | `createSeededRandom(seed)`, 체크포인트에 상태 저장 | 일반 게임은 재현할 수 없음 |
+| **시간 진행** | `GameScene.update`: `elapsedTime += delta/1000`. 일시정지·업그레이드 선택 중에는 경과 시간·물리·스폰 타이머·무적 타이머가 모두 멈춤(`upgradeSystem` 선택 진입부) | `tick`: `elapsed += 0.05`. **업그레이드 대기(`pendingChoice`) 중에도 이동·스폰·전투·보상이 진행**되고 새 파편 획득만 건너뜀. 서버 일시정지·재접속 대기 중에는 `tick`을 부르지 않음 | 선택 중 시간 정지 여부가 다름 |
+| **정지 종류** | 수동 일시정지(무제한), 선택 화면 | 수동 `pause/resume` 메시지(**무제한**), 연결 끊김 재접속 대기(**1회**, `pauseUsed`), 선택 대기(정지 아님) | 이벤트의 `pause_used`는 “일시정지 1회”가 아니라 “재접속 복구 1회”를 뜻함 |
+| **이벤트 선택 UI** | 오버레이로 선택, 선택 후 재개 | **`EventGameScene`에 선택 UI가 없고 `choice` 메시지를 보내지 않음.** 첫 파편을 먹으면 `pendingChoice`가 계속 남아 이후 파편을 먹을 수 없음. 셀 8·공격 20·풀 HP면 세 선택이 모두 거절돼 서버만으로도 풀 수 없음 | **현재 이벤트 버그.** S4c에서 처리 |
+| **종료 조건** | HP 0. 시간 상한 없음 | HP 0, 코어 경과 60분, 서버 외부 종료(1.1 참고) | 이벤트에는 코어 밖 종료가 있음 |
+| **플레이어 이동** | `playerSystem.handleMovement`: `movementVector` + Arcade 속도. 속도는 `difficultySystem.updateDifficultyScaling`에서 계산하고 `runner` 뱃지 배수를 곱함 | `movement.moveWithinBounds`(`playerSpeedAt`) | 공식은 같음. 이벤트에는 뱃지 배수 없음 |
+| **월드 경계** | Arcade 바디가 월드 경계(`setBounds`)에 걸림(바디 가장자리 기준) | 중심 좌표를 `[0, width]`·`[0, height]`로 clamp | 끝에서 멈추는 정확한 위치가 다름 |
+| **적 스폰 주기** | Phaser `time.addEvent` 타이머, 매 프레임 `delay = profile.spawnDelaySeconds*1000`으로 갱신. 씬 시계 기준 | `spawnAccumulator`(게임 시간) 기반 `while` 루프 | 주기 공식은 같음. 시계가 다름 |
+| **스폰 수/상한** | `1 + round(extraCap*pressure) + PHASE_SPAWN_AMOUNT_BONUS`, `extraCap = 4 × 뱃지 배수`, 상한 × 뱃지 배수 | `1 + round(4*pressure) + (1/2/3)`, 상한 그대로 | 뱃지 배수 |
+| **플레이어 강도** | `getPlayerStrength`: 분모를 `ATTACK_UPGRADE_MAX`·기본/최대 셀 수에서 계산 | `playerStrength`: 기본 셀 3, 분모 30 고정 | 기본값에서는 같음. 상수를 바꾸면 갈라짐 → S2에서 같은 출처로 묶음 |
+| **스폰 위치** | `getRandomSpawnPosition`: **카메라 화면 가장자리 + 80px**(화면 크기에 따라 달라짐) | 플레이어 주변 원형 820~1240px | 다름. 일반은 해상도에 따라 결과가 달라짐 |
+| **적 종류** | `pickSpawnType`: 티어 선택 + 슈터 상한·주기 | `TYPES_BY_TIER`에 슈터 없음 | **이벤트에는 슈터가 생성되지 않음**(조향·사격 코드는 있고 테스트는 슈터를 직접 주입함) |
+| **적 HP** | 기본 + 난이도 + 엔드리스 5분마다 +3 | 기본 + 난이도 | 엔드리스 보너스 |
+| **적 속도** | 스폰 시 `randomInt(min*speedFactor, max*speedFactor)`(정수, 그 시점 계수 고정) | 스폰 시 실수 랜덤, 매 틱 `enemySpeedFactorAt` 곱함 | 계수 적용 시점·정수화 |
+| **적 이동/분리** | 한 번 만든 64px 격자로 이웃 탐색, 공통 72px 분리 + **슈터끼리 96px 추가 분리**, 결과는 Phaser 속도로 적용(동시 갱신) | 전체 쌍 O(n²) 72px 분리, **앞 적의 좌표를 즉시 갱신**해 뒤 적이 갱신된 좌표를 읽음(순차 갱신) | 탐색·갱신 방식, 슈터 분리 |
+| **원거리 컬링** | 2600px | 없음 | |
+| **슈터 탄** | 플레이어 피격 + **다른 적과 겹치면 사라지고 그 적에 넉백**(발사자 제외, 피해 없음) | 플레이어 피격만 | 탄-적 상호작용 |
+| **충돌 판정** | Arcade `overlap` **10쌍**. 픽셀 적 바디는 크기별 12/14/20px 원. 플레이어·셀 탄·슈터 탄은 각자 다른 바디 설정 | 거리 판정, 적 접촉 28px, 적탄 20px, 셀 명중 22px, 코인 28px, 아이템 36px | 판정 방식과 반경 |
+| **피격/무적** | 1.5초 무적. 수동 정지·선택 화면에서 무적 타이머 보존 | 1.5초 무적. 서버 정지 중에는 `tick`이 멈추므로 보존. 선택 대기 중에는 흐름 | 차이는 선택 대기 중 흐름 + 뱃지·보스 피해 예외 |
+| **셀 공격** | 셀 궤도 위치에서 격자로 목표 탐색, 유도 탄이 **물리 충돌로 지나가는 다른 적도 맞힘**. 피해 0.8~1.2배, 크리티컬·체인 뱃지, 넉백 0.12초 | 같은 방식으로 목표 탐색, **선택한 목표 ID에만** 피해. 넉백 없음 | 비목표 명중·뱃지·넉백 |
+| **셀 수** | 업그레이드 선택. `updateCellCountByKills`는 정의만 있고 호출되지 않음 | `applyUpgradeChoice` | 같음 |
+| **점수** | 처치 시 코인 생성, 주울 때 `modifyKillScore`(뱃지) 적용 후 가산 | 처치 시 더한 점수를 다시 빼고 코인 생성, 주울 때 가산 | 뱃지, 우회 구조 |
+| **코인** | 자석 80px/450(강자석 뱃지), 수명, 생성 위치 ±4 | 자석 80px/450, 수명·지터 없음 | |
+| **파편** | 정수 좌표. 활성 상한 3 + 뱃지. 성공 시 `이전 임계 + 간격`, 실패(상한) 시 `현재 킬 + 간격`. 간격 × 뱃지 배수 | 실수 좌표. 상한 없음. 항상 `현재 킬 + 간격` | 좌표·상한·임계 갱신 |
+| **선택지** | 파편: 셀/공격/HP와 뱃지 뽑기·건너뛰기·장착. **파칭코 티켓은 별도 흐름** | 셀/공격/HP(서버 처리만, 클라이언트 UI 없음) | |
+| **보스** | `bossSystem.js`(945줄): 처치 수 기반 등장, 스폰 위치와 **패턴 발동이 카메라 가시 영역에 의존**, 탄·드랍(파칭코 티켓, 포션) | 없음 | |
+| **뱃지** | `badgeSystem.js`, 5분마다 슬롯 +1. 뽑기 결과와 뽑기 애니메이션이 씬 RNG를 공유 | 없음 | |
+| **페이즈** | `phaseAt`(5분/10분) | 같은 함수 | 같음 |
+| **클리어 보너스** | 15분 이상이면 ×1.5 | ×1.5 | 같음 |
+| **난수** | `authoritativeSeed`가 없으면(현재 항상) `Math.random`. `compassSystem`은 `Math.random` 직접 사용 | `createSeededRandom(seed)`, 체크포인트에 상태 저장 | 일반은 재현할 수 없음 |
+| **스냅샷 전송** | 해당 없음 | 적 120·코인 180·아이템 8·적탄 80개로 자르고 좌표 반올림 | 적 600마리 상황을 다 보여 주지 못함 |
 
 ### 1.3 결론
 
-1. 이벤트 코어는 일반 게임 규칙의 **부분집합이고 일부는 다르다**(슈터 없음, 스폰 위치, 넉백, 엔드리스 HP, 선택 중 시간 흐름). 오너가 의도한 차이인지 정리되지 않은 상태라 [D1](#d1-이벤트-모드의-규칙-범위)에서 결정한다.
-2. 일반 게임은 화면 크기, Phaser 시계, `Math.random`, 물리 엔진에 의존하므로 같은 입력을 넣어도 같은 결과가 나오지 않는다.
-3. 공유 함수(`src/core/*`)는 이미 있지만 “틱 하나를 진행하는 주체”가 두 개(Phaser 씬, `EventGameCore`)다. 이 주체를 하나로 합치는 것이 이 설계의 핵심이다.
+1. 이벤트 코어는 일반 게임 규칙의 부분집합이고 일부는 다르다. 의도한 차이인지 정리되지 않았으므로 [D1](#d1-이벤트-모드의-규칙-범위와-정지-정책)에서 결정한다.
+2. 이벤트 모드에는 **선택 UI가 없어 첫 파편 이후 업그레이드가 막히는 버그**가 있다. 선택 정지 규칙을 넣기 전에 반드시 선택 프로토콜부터 만들어야 한다(S4c).
+3. 일반 게임은 화면 크기, Phaser 시계, `Math.random`, 물리 엔진에 의존하므로 재현할 수 없다.
+4. “틱 하나를 진행하는 주체”가 둘(Phaser 씬, `EventGameCore`)이다. 이를 하나로 합치는 것이 이 설계의 핵심이다.
 
 ---
 
@@ -76,169 +84,220 @@
 ```
 ┌──────────────────────────── 브라우저 ────────────────────────────┐
 │ GameScene (Phaser)                                               │
-│   └ 렌더: SnapshotRenderer ← sim.view()     연출: sim.drainEvents() │
+│   └ SnapshotRenderer ← SimView    연출/HUD/로그 ← SimEvent         │
 │ InputAdapter (키보드/터치 → 입력 비트)                            │
 │ SimDriver ─┬─ LocalSimDriver  : 브라우저에서 createSim 고정 틱 실행 │
-│            └─ RemoteSimDriver : WebSocket으로 서버 스냅샷 수신     │
+│            └─ RemoteSimDriver : WebSocket 연결·상태 수신·명령 송신 │
 └──────────────────────────────────────────────────────────────────┘
 ┌──────────────────────────── 이벤트 서버 ─────────────────────────┐
-│ server.js → createSim(같은 모듈) 20Hz → 스냅샷 전송·체크포인트     │
+│ server.js → createSim(같은 모듈) 20Hz → 스냅샷/이벤트 전송·체크포인트 │
 └──────────────────────────────────────────────────────────────────┘
-          공통: src/core/sim/*  +  src/core/balance.js  (Phaser·DOM·Node API 없음)
+       공통: src/core/sim/*  +  src/core/balance.js  (Phaser·DOM·Node API 없음)
 ```
 
-### 2.2 코어 인터페이스(초안)
+### 2.2 결정성 계약
+
+- **보장 범위:** 같은 런타임·같은 버전에서, 같은 `(mode, seed, engineVersion, balanceHash, 시작 상태, 틱별 적용 입력, 틱별 명령)`이면 같은 비교 표현 해시가 나온다.
+- **보장하지 않는 것:** 런타임이 다를 때(V8 vs JavaScriptCore, Node 버전 차이)의 비트 단위 일치. 코어는 `sin/cos/exp/hypot/atan2`를 쓰므로 마지막 비트가 달라질 수 있다. 런타임 사이의 서버 검증이 필요해지면 결정적 수학(테이블·고정소수점)과 엔진·밸런스 버전 보관을 먼저 해야 한다([D3](#d3-일반-게임-점수-검증과-리플레이-보관)).
+- **테스트 기준 두 가지:**
+  1. *동일 런타임 해시 테스트*(Node, CI): 골든 비교 표현 해시가 같아야 통과.
+  2. *브라우저 동작·경계 테스트*: 해시 비교가 아니라 동작을 확인(같은 입력 기록을 브라우저 드라이버로 돌려 생존·점수 범위·종료 사유가 같은지, 선택·일시정지·탭 복귀·리사이즈·종료가 정상인지).
+- **코어 작성 규약:**
+  1. 상태는 평범한 객체와 배열만 쓴다. 엔티티는 `id`로 참조한다(객체 참조 `targetRef` 금지).
+  2. 순회 순서는 배열 순서(생성 순)로 고정한다. 거리가 같으면 배열 인덱스가 작은 쪽을 고른다(현재 `nearestTarget`의 `<` 비교와 같음).
+  3. 코어 안의 난수는 `createSim`이 만든 RNG 하나에서만 뽑는다. 레거시 `randomFrom(scene)`의 `Math.random` 기본값은 레거시 전용으로 남기고 코어는 RNG를 인자로 명시적으로 받는다.
+  4. `Math.random`, `Date`, `performance`, `Phaser`, DOM 사용 금지. **코어가 import하는 모듈 전체(전이 의존 포함)**를 검사 대상으로 한다(S3a 테스트).
+  5. 틱 안의 실행 순서는 고정한다. **S3까지는 현행 순서**(플레이어 이동·셀 회전 → 스폰 → 적 이동·적탄/접촉 피해 → 셀 타격 → 보상 → 종료 판정)를 그대로 지키고, 재정렬이 필요하면 S4a에서 골든 재기록과 함께 한다.
+
+### 2.3 코어 인터페이스(초안)
 
 ```js
 // src/core/sim/index.js
-export const ENGINE_VERSION = 1;            // 규칙 코드가 바뀌면 올림(결과·체크포인트에 기록)
+export const ENGINE_VERSION = 1;   // 규칙 코드가 바뀌면 올림
 
 export function createSim({ seed, mode = "regular", balance = BALANCE, restored = null }) → Sim
 
 interface Sim {
-  // 1틱 진행. input은 비트마스크(UP=1, DOWN=2, LEFT=4, RIGHT=8). dt 인자는 받지 않음.
+  // 대기 중인 명령을 도착 순서(seq)대로 적용한 뒤 1틱 진행. input은 비트마스크(UP=1, DOWN=2, LEFT=4, RIGHT=8).
   step(inputMask: number): void;
-  // 틱 사이에 적용하는 명령. 적용 틱을 기록해 리플레이 가능하게 함.
-  command(cmd: { type: "choose", choice } | { type: "equipBadge", id, slot } | { type: "pachinko" } …): boolean;
+  // 다음 step 직전에 적용할 명령을 큐에 넣음. 즉시 검증 결과를 돌려주되 상태 변경은 step 직전에 일어남.
+  enqueue(cmd: Command): { accepted: boolean, seq: number };
+  // 외부(서버·드라이버)가 판을 끝낼 때. 상태를 바꾸지 않고 종료 사유만 기록.
+  finishExternally(reason: "wallclock" | "reconnect_expired" | "second_disconnect" | "abandoned"): void;
 
-  readonly tick: number;                    // 정수. elapsed = tick * TICK_SECONDS
-  view(): SimView;                          // 렌더용 읽기 전용 스냅샷(현재 snapshot()과 같은 역할)
-  drainEvents(): SimEvent[];                // 이번 틱 이후 쌓인 사건 목록
-  result(): { score, play_seconds, is_clear, engine_version, balance_hash };
-  serialize(): object;                      // 체크포인트용 순수 JSON
+  readonly tick: number;           // 정수
+  view(limits?: ViewLimits): SimView;
+  drainEvents(): SimEvent[];       // 마지막 drain 이후 쌓인 이벤트(여러 틱 분량일 수 있음)
+  result(): { score, play_seconds, is_clear, end_reason, end_tick, state };
+  serialize(): object;             // 체크포인트용 순수 JSON
+  canonical(): object;             // 버전 고정 비교 표현(테스트용)
 }
 
-type SimEvent =
-  | { type: "enemyKilled", id, x, y, enemyType }   | { type: "playerHit", source: "contact"|"projectile", isShooter }
-  | { type: "coinPicked", value }                   | { type: "itemPicked", choices }
-  | { type: "phaseChanged", phase }                 | { type: "clearReached" }
-  | { type: "bossSpawned", id }                     | { type: "badgeSlotUnlocked", count }
-  | { type: "finished", isClear };
+type Command =
+  | { type: "choose", choiceId, choice }
+  | { type: "badgeDraw" | "badgeSkip", choiceId } | { type: "badgeEquip", choiceId, id, slot }
+  | { type: "pachinko", ticketId };
+
+type SimEvent = { tick, seq, type, ... };   // tick+seq로 전역 순서를 가짐
+// type: enemyKilled, playerHit{source,isShooter}, coinPicked{value}, choiceOpened{choiceId,options},
+//       choiceResolved{choiceId,choice,auto}, choiceSkipped, phaseChanged, clearReached,
+//       bossSpawned, badgeSlotUnlocked, finished{reason}
 ```
 
-**틱과 시간.** `TICK_HZ`는 `balance.js`에 둔다(초기값 20, 현재 서버와 같음. [D2](#d2-틱-레이트) 참고). 경과 시간은 정수 `tick`에서 계산하고 실수를 누적하지 않는다. 일시정지와 업그레이드 선택 중 정지는 코어 규칙(`pendingChoice`가 있으면 시간 정지 여부)과 드라이버(일시정지 중에는 `step`을 호출하지 않음)로 나눈다.
+**명령 적용 시점(before-step 규약).** 틱 N의 `step` 직전에 그때까지 큐에 들어온 명령을 `seq` 순서로 적용한다. 지금 서버는 WebSocket 콜백에서 `choose()`를 즉시 호출하지만 콜백과 다음 `tick` 사이에 다른 틱이 없으므로 “틱 N 직전 적용”과 결과가 같다. 정지 중(수동·재접속 대기)에 들어온 명령은 큐에 쌓였다가 재개 후 첫 `step` 직전에 적용한다. 이 점이 현행(정지 중 즉시 적용)과 다르므로 S3a에서는 현행처럼 즉시 적용하고 기록만 “다음 틱 직전”으로 남긴다. 큐 적용으로의 전환은 선택 프로토콜과 함께 S4c에서 한다.
 
-**입력.** 코어는 틱마다 비트마스크 하나만 받는다. 입력 기록은 `[[tick, mask], …]` 형태로 값이 바뀔 때만 남기는 런렝스 방식이다. 명령은 `[[tick, cmd], …]`로 남긴다. 이 둘과 시드, `ENGINE_VERSION`, `balance_hash`가 있으면 한 판을 완전히 재현할 수 있다.
+**틱과 시간.** `TICK_HZ`는 `balance.js`에 둔다(초기값 20). S3까지는 경과 시간을 현행처럼 실수로 누적하고(`elapsed += 0.05`), S4a에서 `elapsed = tick / TICK_HZ`로 바꾼다. 18,000틱에서 누적값은 899.9999999997292초, 곱셈 값은 900초라서 **클리어 판정 틱이 하나 달라진다.** S4a 골든 재기록 사유에 적는다.
 
-**난수.** 코어 안의 모든 난수는 `createSeededRandom` 스트림 하나에서 뽑는다. `Math.random`, `Date`, `performance`, `Phaser.Math.Between`은 코어에서 금지한다(린트 규칙 또는 테스트로 검사, S3 참고). 일반 게임의 시드는 판마다 브라우저에서 만든다(`crypto.getRandomValues`). 서버가 시드를 발급할지는 랭킹 문서와 엮인 [열린 질문](#7-열린-질문)이다. 연출용 난수(파티클, 흔들림, 나침반 후보 선택)는 씬에서 `Math.random`을 그대로 써도 된다. 단 그 결과가 게임 상태에 영향을 주면 안 된다.
+**입력.** 코어는 틱마다 비트마스크 하나만 받는다. 기록에는 **실제로 그 틱에 적용된 마스크**를 남긴다. 서버의 20ms 입력 필터와 시퀀스 검사, 브라우저의 프레임 샘플링은 코어 밖 정책이며, 기록은 그 결과만 담는다.
 
-**결정성 규칙(코어 코드 작성 규약).**
-1. 상태는 평범한 객체와 배열만 쓴다. 엔티티는 `id`로 참조하고 객체 참조(`targetRef`)는 쓰지 않는다. 직렬화하면 객체 참조가 끊기기 때문이다.
-2. 순회 순서는 배열 순서(생성 순)로 고정한다. 공간 격자도 셀 키 순서가 아니라 원래 배열 순서로 결과를 합산한다.
-3. 틱 안에서는 실행 순서를 고정한다: 입력 → 시간 → 난이도 → 스폰 → 적 이동 → 보스 → 투사체 → 셀 → 충돌·피해 → 보상 → 종료 판정 → 이벤트 기록.
-4. 같은 JS 엔진 안에서는 위 규칙만 지키면 결정적이다. 엔진이 다르면(V8 vs JavaScriptCore) `Math.sin/cos/exp/hypot` 결과의 마지막 비트가 다를 수 있다. 이 차이는 브라우저 결과를 서버에서 검증할 때만 문제가 된다([D3](#d3-일반-게임-점수-검증-방식)).
+**난수.** 일반 게임의 시드는 판마다 브라우저에서 만든다(`crypto.getRandomValues`). 서버 발급 여부는 랭킹 문서와 엮인 [Q2](#7-열린-질문)다. 연출용 난수(파티클, 흔들림, 나침반 후보, **뱃지 뽑기 애니메이션의 가짜 릴**)는 씬에서 `Math.random`을 써도 되지만 결과에 영향을 주면 안 된다. 뽑기 결과 자체는 코어 RNG에서 나온다.
 
-### 2.3 프런트와 이벤트 서버가 같은 코어를 쓰는 방식
+### 2.4 리플레이 기록 계약
+
+```js
+{
+  format: 1, mode, seed, engineVersion, balanceHash,
+  start: { kind: "fresh" } | { kind: "checkpoint", checkpoint },   // 고정 초기 체크포인트에서 시작 가능
+  inputs:   [[tick, mask], ...],          // 마스크가 바뀐 틱만(런렝스)
+  commands: [[tick, seq, cmd], ...],      // tick = 적용된 step의 번호(before-step)
+  endTick, endReason                      // "dead" | "core_cap" | "wallclock" | "reconnect_expired" | "second_disconnect" | "abandoned" | "test_limit"
+}
+```
+
+- **코어 테스트의 정의:** 리플레이는 `endTick`까지 `step`을 실행한 것이다. 외부 종료 사유는 시뮬레이션이 아니라 기록에 담긴 사실이고, 재생기는 `endTick`에서 멈춘 뒤 `finishExternally(endReason)`을 호출한다. 그래서 정지 시간·실제 시각 종료가 섞인 이벤트 판도 같은 기록이면 같은 결과가 된다.
+- **정지:** 수동 정지와 재접속 대기 중에는 `step`이 없으므로 기록에 나타나지 않는다. 선택 대기 시간 제한([D1](#d1-이벤트-모드의-규칙-범위와-정지-정책))은 코어 안의 틱 카운터로 세므로 기록만으로 재현된다.
+- **서버 재시작:** 서버는 마지막 체크포인트로 되돌아가므로 그 뒤의 틱은 실제로 일어나지 않은 것이 된다. 그래서 서버가 리플레이를 남긴다면 **기록을 체크포인트와 같은 Redis 값에 함께 저장**해 둘이 항상 같은 틱을 가리키게 한다. 재시작 후 기록은 체크포인트 틱에서 이어진다.
+- **서버가 실제로 기록을 남길지**는 [D3](#d3-일반-게임-점수-검증과-리플레이-보관)에서 정한다. 형식만 S3a에서 정하고, 테스트 하네스는 S1부터 이 형식을 쓴다.
+
+### 2.5 프런트와 이벤트 서버가 같은 코어를 쓰는 방식
 
 | | 일반 게임 | 이벤트 게임 |
 |---|---|---|
-| 코어 실행 위치 | 브라우저(`LocalSimDriver`) | 이벤트 서버(`server.js`) |
-| 틱 공급 | `update(time, delta)`에서 누산기: `acc += delta; while (acc >= TICK_MS) { sim.step(input); acc -= TICK_MS }`. 한 프레임 최대 틱 수에 상한을 둠(탭 복귀 시 폭주 방지) | `setInterval(50ms)` 그대로 유지 |
-| 렌더 | 직전·현재 `view()`를 `acc/TICK_MS` 비율로 보간 | 수신 스냅샷 보간(지금 `EventGameScene`이 하는 방식) |
-| 렌더 코드 | **같은 `SnapshotRenderer`**(`EventGameScene`의 스프라이트 동기화 코드를 `src/render/`로 추출) | 같음 |
-| 연출 | `drainEvents()` → 사운드·팝업·HUD 갱신 | 서버가 스냅샷과 함께 이벤트를 보냄(또는 스냅샷 차이로 추론, S5에서 결정) |
-| 모드 차이 | `mode: "regular"` | `mode: "event"`. 차이(60분 상한 등)는 코드 분기가 아니라 `balance.modes.event` 데이터로 표현 |
+| 코어 실행 위치 | 브라우저(`LocalSimDriver`) | 이벤트 서버 |
+| 틱 공급 | 누산기(아래 프레임 정책) | `setInterval(50ms)` 유지 |
+| 뷰 | `view()` 전체(제한 없음) | `view(REMOTE_LIMITS)`: 개수 제한 + 좌표 반올림. **자를 때는 플레이어와 가까운 순서**로 남겨 위험한 근접 엔티티가 빠지지 않게 함(S5) |
+| 보간 | 직전·현재 뷰를 `acc/TICK_MS`로 선형 보간 | 지금의 지수 추종을 S5에서 그대로 유지. 통일 여부는 S6b 플레이 테스트 후 결정 |
+| 렌더 코드 | 같은 `SnapshotRenderer` | 같음 |
+| 연출 이벤트 | `drainEvents()`를 매 프레임 호출(여러 틱 분량) | `state` 메시지에 마지막 전송 이후의 이벤트를 `events`로 실어 보냄. 클라이언트는 `(tick, seq)`로 중복을 거름. 재연결 시 `ready` 스냅샷으로 초기화하고 그 전 이벤트는 버림. 종료 직전 이벤트는 `saving` 직전 마지막 `state`에 실음 |
+| 모드 차이 | `mode: "regular"` | `mode: "event"`. 차이는 코드 분기가 아니라 `balance.modes.event` 데이터로 표현 |
 
-`event-server/game-core.js`의 `EventGameCore`는 S3에서 `createSim`을 감싸는 얇은 어댑터가 된다. 기존 `server.js`, 체크포인트 형식, 테스트는 그대로 동작한다. 이후 단계에서 어댑터를 없앨지는 선택 사항이다.
+**`LocalSimDriver` 프레임 정책(S6a).**
+- 입력은 프레임마다 한 번 읽고 그 프레임에 실행하는 모든 틱에 적용한다. 프레임레이트에 따라 같은 키 타이밍이 다른 틱에 반영될 수 있으며, 이는 허용한다(기록에는 실제 적용 마스크가 남으므로 재현성에는 영향이 없다).
+- 한 프레임 최대 틱 수는 `MAX_TICKS_PER_FRAME = 5`. 상한에 도달하면 **남은 누산 시간을 버린다**(`acc = 0`). 따라잡기 폭주 대신 게임이 잠시 느려진다.
+- 일시정지·선택 UI 열림·탭 숨김(`visibilitychange`)·복귀 때 `acc = 0`, 입력 초기화.
+- 명령은 `enqueue` 후 다음 `step` 직전에 적용한다.
 
-### 2.4 밸런스 수치의 위치
+**`EventGameCore`**는 S3a에서 `createSim`을 감싸는 얇은 어댑터가 된다. `server.js`, 결과 페이로드(`state` 포함, Django가 `final_state_hash`를 계산함), 종료 응답은 그대로 유지한다.
 
-- **파일:** `src/core/balance.js` 하나. 모든 값을 `Object.freeze`한 객체로 export한다(JSON이 아니라 JS 모듈로 둔다. 이유는 [D5](#d5-밸런스-파일-형식)).
-- **범위:** 게임 결과에 영향을 주는 모든 숫자. `constants.js`의 게임플레이 값, `game-core.js`와 `enemyRules.js`의 하드코딩 숫자, system 파일의 지역 상수(자석 반경, 넉백 140px·s와 0.12초, 체인 홉 수, 크리티컬 확률 0.2 …), 판정 반경, `TICK_HZ`, 모드별 차이(`modes.regular`, `modes.event`).
-- **남는 것:** 렌더·연출 값(그리드 색, 트윈 시간, 폰트, `USE_PIXEL_SPRITES`, `DEV_MODE`)은 `src/config/constants.js`에 남긴다. 옮기는 동안 `constants.js`가 `balance.js`의 값을 같은 이름으로 다시 export해서 기존 import가 깨지지 않게 한다.
-- **버전:** `balanceHash()`(안정 정렬한 JSON의 해시)를 결과와 체크포인트에 기록한다. 같은 엔진 버전이라도 수치가 바뀌면 리플레이가 달라지기 때문이다.
-- **배포:** `src/core/` 아래에 두므로 이벤트 서버 `Dockerfile`(`COPY src/core/`)과 `railway.toml`의 `watchPatterns`(`/src/core/**`)를 바꾸지 않아도 된다. `src/core/` 밖에 두면 두 파일을 함께 고쳐야 한다.
+### 2.6 밸런스 수치의 위치
+
+- **파일:** `src/core/balance.js` 하나. 중첩 객체까지 **깊게 `Object.freeze`**한다. JSON이 아니라 JS 모듈로 둔다([D5](#d5-밸런스-파일-형식)).
+- **의존 방향:** `balance.js`는 아무것도 import하지 않는다. `constants.js`가 `balance.js`를 다시 export한다(역참조 금지).
+- **범위:** 게임 결과에 영향을 주는 모든 숫자. `constants.js`의 게임플레이 값, 하드코딩 숫자, system 지역 상수(자석, 넉백 140·0.12초, 체인 홉, 크리티컬 0.2, 슈터 분리 96 …), 판정 반경, `TICK_HZ`, 논리 화면 크기, 모드별 차이(`modes.regular`, `modes.event`), **현재 두 경로가 따로 계산하는 값의 출처**(예: 플레이어 강도 분모는 `ATTACK_UPGRADE_MAX + (CELL_MAX - CELL_BASE) * 2` 하나로).
+- **남는 것:** 렌더·연출 값은 `src/config/constants.js`에 남긴다.
+- **해시:** `balanceHash()`는 키를 정렬한 JSON에 대한 **동기식 순수 JS 해시**(FNV-1a 64비트, 16진수 문자열)로, 모듈 로드 시 한 번 계산한다. 브라우저 SubtleCrypto는 비동기라 쓰지 않는다. `createSim({ balance })`에 다른 객체를 넘기면 그 객체로 다시 계산해 결과와 체크포인트에 기록한다.
+- **배포:** `src/core/` 아래에 두므로 Dockerfile과 `railway.toml` `watchPatterns`를 바꾸지 않아도 된다.
 
 ---
 
 ## 3. GameScene.js 분리 경계
 
-이후 “GameScene 역할 분리” 작업은 이 표를 따른다. 기준: **게임 결과(점수, 생존, 클리어, 다음 틱 상태)에 영향을 주면 코어**, Phaser 객체를 만지면 씬, 둘 다 아니면 별도 시스템이다.
+기준: 게임 결과(점수, 생존, 클리어, 다음 틱 상태)에 영향을 주면 코어, Phaser 객체를 만지면 씬, 둘 다 아니면 별도 시스템이다.
+
+**레거시 공존 원칙:** S9에서 기본값을 바꾸기 전까지 레거시 `GameScene`이 기본 경로다. 그래서 S7·S8에서 코어에 뱃지·보스를 **새로 구현**하되 레거시 `badgeSystem`·`bossSystem`의 규칙 코드와 씬의 호출부(뱃지 초기화, 보스 상태·충돌·업데이트 연결)는 **S10까지 지우거나 표시 전용으로 바꾸지 않는다.** 레거시와 플래그 경로를 S9까지 모두 CI와 수동 확인 대상으로 둔다.
 
 ### 3.1 코어로 갈 것 (`src/core/sim/*`)
 
 | 현재 위치 | 내용 |
 |---|---|
-| `GameScene.update` | 경과 시간 증가, 클리어 도달 판정(`isClearAchieved`), 5분마다 뱃지 슬롯 +1 |
-| `GameScene.endGame` | 최종 점수 계산(클리어 ×1.5) |
-| `GameScene.create` | 초기 상태(점수, HP, 공격력, 셀, 파편 임계, 뱃지 슬롯). `createRunState` 확장 |
-| `difficultySystem.*` | 난이도 계수, 속도 램프, 압력, 스폰 주기. **Phaser 타이머(`spawnEvent`)를 코어 누산기로 대체** |
-| `enemySystem` | 스폰(수, 위치, 종류, 스탯), 슈터 상한, 이동·분리(공간 격자), 컬링, 슈터 사격, 탄 만료, 적-탄 상호작용 |
-| `playerSystem.handleMovement`, `applyPlayerDamage` | 이동, 피해, 무적 |
-| `cellSystem` | 셀 각도, 목표 선택, 유도·복귀, 셀 수 |
-| `upgradeSystem` | 피격 처리(피해 편차, 크리티컬, 체인, 넉백), 코인 생성·수명·획득 점수, 파편 생성·임계, 업그레이드 적용, 포션, 파칭코 **결과 추첨** |
+| `GameScene.update` | 경과 시간, 클리어 도달 판정, 5분마다 뱃지 슬롯 +1 |
+| `GameScene.endGame` | 최종 점수(클리어 ×1.5) |
+| `GameScene.create` | 초기 상태. `createRunState` 확장 |
+| `difficultySystem.*` | 난이도 계수, 속도 램프, 압력, 스폰 주기. Phaser 타이머를 코어 누산기로 대체 |
+| `enemySystem` | 스폰(수, 위치, 종류, 스탯), 슈터 상한, 이동·분리, 컬링, 슈터 사격, 탄 만료, 슈터 탄-적 상호작용 |
+| `playerSystem` | 이동, 피해, 무적(정지 중 보존 규칙 포함) |
+| `cellSystem` | 셀 각도, 목표 선택, 유도·복귀, 비목표 명중, 셀 수 |
+| `upgradeSystem` | 피격 처리(피해 편차, 크리티컬, 체인, 넉백), 코인 생성·수명·획득, 파편 생성·상한·임계, 업그레이드 적용, 포션, 뱃지 뽑기 결과, 파칭코 결과 |
 | `magnetSystem` | 코인 끌어당김 |
-| `badgeSystem` | 뱃지 효과(점수 배수, 속도, 재생, 스폰 배수, 강자석 …)와 장착 규칙 |
-| `bossSystem` | 등장 조건, HP·보상, 이동, 패턴 타이밍·탄, 접촉, 드랍. **Phaser `time.delayedCall`·트윈 기반 타이밍을 틱 타이머로 대체** |
-| `collisionSystem` | Arcade `overlap` 11쌍을 반경 판정으로 대체. 반경은 `balance.js` 값 |
+| `badgeSystem` | 뱃지 효과와 장착 규칙 |
+| `bossSystem` | 등장 조건, 스폰 위치, 패턴 발동 조건(**논리 가시 영역** 기준, [D6](#d6-논리-화면과-체감-변화-허용-범위)), HP·보상, 이동, 탄, 접촉, 드랍. Phaser `delayedCall`·트윈 기반 타이밍을 틱 타이머로 대체 |
+| `collisionSystem` | Arcade `overlap` 10쌍을 반경·선분 판정으로 대체 |
 
-### 3.2 씬에 남을 것 (`GameScene` / `EventGameScene`)
+### 3.2 씬에 남을 것
 
-- Phaser 생명주기(`preload`, `create`, `update`, `shutdown`), 리사이즈, 카메라 추적.
-- `SnapshotRenderer` 호출: 스프라이트 생성·풀링·제거, 방향 프레임, 보간.
-- 배경 그리드와 페이즈 시각 효과(`updateVisualPhase`, `drawBackgroundGrid`, `getMajorGridWaveState`).
-- `drainEvents()`에 따른 연출: `showPhaseAlert`, 클리어 문구, 점수 팝업·트윈, 피격 플래시, 파티클, 효과음.
-- HUD 갱신(`hudSystem`), 나침반(`compassSystem`, 표시만 함), 개발용 디버그 오버레이.
-- 오버레이 UI(업그레이드·뱃지·파칭코 선택, 일시정지, 게임 오버)의 표시. 사용자가 고른 결과는 `sim.command()`로 넘긴다.
+- Phaser 생명주기, 리사이즈, 카메라 추적.
+- `SnapshotRenderer` 호출.
+- 배경 그리드와 페이즈 시각 효과.
+- `SimEvent`에 따른 연출: 페이즈 알림, 클리어 문구, 점수 팝업, 피격 플래시, 파티클, 효과음, 뽑기 애니메이션.
+- HUD(`hudSystem`). S6b에서 씬 필드 대신 `SimView`를 읽는 어댑터로 바꾼다.
+- 나침반(표시만), 개발용 디버그 오버레이.
+- 오버레이 UI의 표시. 고른 결과는 `enqueue()`로 넘긴다.
 
 ### 3.3 별도 시스템으로 뺄 것
 
-| 새 모듈(제안 경로) | 내용 | 이유 |
-|---|---|---|
-| `src/engine/simDriver.js` (`LocalSimDriver`, `RemoteSimDriver`) | 고정 틱 누산기, 일시정지, 보간 비율, 프레임당 최대 틱 수 | 씬과 코어 사이 시간 관리. 가짜 시계로 단위 테스트 가능 |
-| `src/engine/inputAdapter.js` | 키보드·WASD·터치 → 입력 비트마스크, 입력 기록 | 일반/이벤트 공용. 리플레이 기록의 원천 |
-| `src/render/snapshotRenderer.js` | 현재 `EventGameScene`의 `serverEnemySprites` 등 동기화 코드 | 일반/이벤트가 같은 렌더러를 쓰게 함 |
-| `src/systems/playLogSystem.js` | `playLogStats`, 분당 스냅샷, `submitPlayLog` | 지금은 `GameScene.create` 안의 클로저. 코어 이벤트(`playerHit`)를 구독하는 방식으로 바꿈 |
-| `src/api/scoreApi.js`(기존) 연결부 | 결과 제출 | 제출 형식은 랭킹 문서에서 결정 |
-| `bgmSystem`, `soundGuard`(기존) | 그대로 | 이미 분리됨 |
+| 새 모듈(제안 경로) | 내용 |
+|---|---|
+| `src/engine/simDriver.js` | `LocalSimDriver`(누산기·프레임 정책), `RemoteSimDriver`(소켓 연결·재연결·`state`/`events` 수신·명령 송신. 지금 `EventGameScene`에 있는 책임) |
+| `src/engine/inputAdapter.js` | 키보드·WASD·터치 → 입력 비트마스크 |
+| `src/engine/replayRecorder.js` | [2.4](#24-리플레이-기록-계약) 형식 기록 |
+| `src/render/snapshotRenderer.js` | `EventGameScene`의 스프라이트 동기화 코드 |
+| `src/systems/playLogSystem.js` | `playLogStats`, 분당 스냅샷, 피해 메타데이터(`source`, `isShooter`), `submitPlayLog`. `SimEvent`를 구독 |
+| 결과 제출 | 기존 `scoreApi`. 형식은 랭킹 문서에서 결정 |
 
 ---
 
-## 4. 난수 정수 넘침과 체크포인트 v1 호환
+## 4. 난수 정수 넘침과 체크포인트 호환
 
 ### 4.1 문제
 
-`src/core/random.js`:
-
 ```js
 state += 0x6d2b79f5;          // |0 이 없어 state가 계속 커지는 실수가 됨
-let value = state;
-value = Math.imul(value ^ (value >>> 15), value | 1);
 ```
 
-- 호출마다 `state`가 약 1.83×10⁹씩 커진다. 약 **490만 번** 호출하면 2^53을 넘고, 그 뒤로는 더해도 아랫자리 비트가 반올림으로 사라진다.
-- 이벤트 코어는 어그로가 없는 적 하나당 틱마다 난수를 2번 쓴다(`moveEnemies`의 배회각). 적 200마리면 틱당 약 400번, 20Hz 기준 **10분 남짓**이면 2^53에 도달한다. 60분 판이면 약 2^57까지 올라가서 `state mod 2^32`의 아래 4~5비트가 항상 0이 된다. 그만큼 난수 품질(주기와 분포)이 떨어진다.
-- 계산은 IEEE 754 배정밀도라서 **결정성은 유지된다**. JSON 직렬화도 실수를 정확히 왕복시키므로 지금의 체크포인트 복원도 정상 동작한다. 즉 정확성보다는 품질 문제이고, Mulberry32의 전제(32비트 상태)가 깨진 것이다.
+- 호출마다 `state`가 약 1.83×10⁹씩 커지고, 약 490만 번 호출하면 2^53을 넘는다. 그 뒤로는 덧셈 결과의 아래 비트가 반올림으로 사라져 `state mod 2^32`의 하위 비트가 고정되고 난수 품질(주기·분포)이 떨어진다.
+- 이벤트 코어에서 틱마다 난수를 쓰는 주된 곳은 어그로가 없는 적의 배회각이다(적 하나당 틱마다 1회. 두 번째 호출은 각도가 없을 때 초기화에만 쓰임). 어그로 없는 적이 200마리라고 가정하면 약 24,600틱, 20Hz로 **약 20분**이면 경계에 닿는다. 실제 도달 여부는 배회 적 수와 판 길이에 달려 있다.
+- 계산은 IEEE 754 배정밀도라서 결정성은 유지된다. JSON은 실수를 정확히 왕복시키므로 현재 복원도 정상이다. 정확성이 아니라 품질 문제다.
 
 ### 4.2 처리 방법
 
 ```js
 state = (state + 0x6d2b79f5) | 0;   // 표준 Mulberry32
-// 복원 시
-if (Number.isFinite(savedState)) state = savedState | 0;
+if (Number.isFinite(savedState)) state = savedState | 0;   // 복원 시 정규화
 ```
 
-**같은 출력이 보장되는 이유:** 이후 연산(`^`, `>>>`, `|`, `Math.imul`)은 모두 피연산자를 ToInt32/ToUint32로, 즉 mod 2^32로 바꾼다. 따라서 `state`가 2^53 미만으로 정확히 표현되는 동안에는 `state`와 `state | 0`이 같은 출력을 만든다. 시드 해시 초기값(`2166136261`, uint32 범위)도 마찬가지다.
+- **같은 출력이 나오는 범위:** 이후 연산은 모두 mod 2^32로 동작하므로, 기존 구현의 **덧셈 결과가 정확히 표현되는 동안**(덧셈 직전 상태 ≤ 2^53 − 0x6d2b79f5) 두 구현의 출력이 같다. 덧셈 직전 상태가 `2^53 − 0x6d2b79f5 + 1`이면 그 상태 자체는 2^53 미만이어도 기존 출력은 `0`, 새 출력은 `1.4668330550193787e-8`로 첫 차이가 난다.
+- **S0 검증:**
+  1. 시드 여러 개에서 처음 100만 번 출력이 일치.
+  2. 정확 범위의 끝(덧셈 직전 = 2^53 − 0x6d2b79f5)에서 출력 일치.
+  3. 그 다음 값(+1)에서 첫 차이가 위 값으로 나타남(차이를 문서화하는 테스트).
+  4. 2^53을 넘는 저장 상태도 오류 없이 복원되고 `getState()`가 int32 범위. 정규화 후 수백만 번 진행해도 상태가 int32 범위를 벗어나지 않음(장기 복원).
+- **설명 방식:** S0는 **체크포인트 형식의 역호환 수정**이다. 정밀도 경계를 이미 넘은 진행 중 판은 복원 후 난수가 “재시작하지 않았다면 나왔을 값”과 달라진다. 이는 운영 결정으로 허용한다: 배포 자체가 서버 재시작이고, 이벤트 판은 서버 권위이며 리플레이 검증을 하지 않는다. 점수·위치·적 같은 판의 연속성은 유지된다.
 
-**검증(S0 완료 조건):** 수정 전 구현을 테스트 파일에 복사해 두고 확인한다.
-1. 시드 여러 개에 대해 처음 100만 번의 출력이 일치한다.
-2. 2^53 미만의 임의 저장 상태(예: 2^40, 2^52 근처)에서 복원했을 때 이후 출력이 일치한다.
-3. 2^53을 넘는 저장 상태도 오류 없이 복원되고 `getState()`가 int32 범위를 반환한다.
+### 4.3 S0의 체크포인트 영향
 
-### 4.3 체크포인트 v1 호환
-
-| 항목 | 결정(추천) |
+| 항목 | 결정 |
 |---|---|
-| 버전 올림 | **S0에서는 올리지 않는다.** `CHECKPOINT_VERSION = 1` 유지 |
-| 읽기 | v1의 `randomState`를 `| 0`으로 정규화한다. 기존 검증(`Number.isFinite`)은 그대로 둔다 |
-| 쓰기 | 새 코드는 항상 int32 `randomState`를 쓴다. 롤백한 옛 코드도 이 값을 그대로 읽을 수 있으므로 **롤백이 안전하다** |
-| 2^53 이상이던 진행 중 판 | 정규화 뒤 첫 난수부터 “서버가 재시작하지 않았다면 나왔을 값”과 달라질 수 있다. 배포 자체가 서버 재시작이고, 이벤트 판은 서버가 권위를 가지며 입력 리플레이 검증을 하지 않으므로 **허용한다**. 판의 연속성(점수, 위치, 적)은 유지된다 |
-| 마이그레이션 수명 | Redis 체크포인트 TTL이 3,900초이므로 배포 후 약 65분이 지나면 v1은 남지 않는다. 그래도 v1 읽기 코드는 v2가 도입된 다음 릴리스까지 유지하고 그 뒤에 삭제한다 |
+| 버전 | 올리지 않음(`CHECKPOINT_VERSION = 1`) |
+| 읽기 | `randomState`를 `| 0`으로 정규화 |
+| 쓰기 | 항상 int32. 롤백한 옛 코드도 `Number.isFinite`를 통과하므로 그대로 읽음 → **S0는 롤백 안전** |
 
-**v2는 언제 도입하나:** S3에서 코어에 정수 `tick`, `engineVersion`, `balanceHash`가 들어갈 때 올린다.
-- 쓰기는 v2, 읽기는 v1과 v2를 모두 받는다.
-- `migrateV1ToV2(state)`: `tick = Math.round(elapsed / TICK_SECONDS)`, `engineVersion = 1`, `balanceHash = "v1-legacy"`, `randomState | 0`.
-- 단 v2 쓰기를 배포한 뒤 v1만 읽는 코드로 롤백하면 진행 중 판을 복원하지 못한다(`Unsupported event checkpoint version`으로 아카이브됨). 그래서 S3은 **이벤트 진행 시간 밖에 배포**하거나, “v2를 읽을 수 있는 코드”를 먼저 배포하고 다음 PR에서 쓰기를 v2로 바꾸는 2단계 배포를 한다(추천: 2단계, S3 안에서 플래그로 처리).
+### 4.4 체크포인트 읽기·쓰기·롤백 계약
+
+현행 서버는 모르는 버전을 만나면 단순히 실패하지 않는다. 원본을 실패 해시에 보존(`archiveCheckpoint`)한 뒤 활성 Redis 키를 지우고, 그 판은 `save_failed`로 끝난다. 따라서 **새 버전을 쓴 뒤 그 버전을 못 읽는 코드로 롤백하면 진행 중인 판이 모두 끝난다.** 또 TTL이 저장할 때마다 갱신되므로 “배포 후 65분”이 지나도 오래된 형식이 남아 있지 않다는 보장이 없다. 이를 막기 위해 아래 계약을 둔다.
+
+| 릴리스 | 읽기 | 쓰기 | 롤백 하한 |
+|---|---|---|---|
+| 현재(`7ce1fdf`)·S0 | v1 | v1 | 없음 |
+| **S3a** | v1, v2 | **v1**(현행과 같은 JSON 필드·같은 gzip/Base64 봉투. 플래그 `EVENT_CHECKPOINT_WRITE_V2` 꺼짐) | 없음(구 리더가 읽을 수 있음) |
+| **S3b** (플래그 켬, 코드 변경은 기본값만) | v1, v2 | v2 | **S3a**. S3a 아래로 롤백 금지 |
+| S4a·S4b·S4c (필드 추가 시) | v2, v3 … | 새 버전 | 각 단계의 “dual-reader” 릴리스 |
+| S10 (v1 제거) | v2 이상 | 최신 | |
+
+- **v1 → v2 마이그레이션:** `tick = Math.round(elapsed / 0.05)`(현행은 고정 20Hz로만 돌았으므로 정확한 추정), **원래 `elapsed` 값은 그대로 보존**(S3까지 실수 누적을 유지하므로), `input` 객체 → 마스크, `engineVersion = 1`, `balanceHash = "legacy-v1"`, `randomState | 0`.
+- **새 필드가 생기는 단계(S4a/b/c):** 마이그레이션 함수에서 기본값을 정한다. 예: 수명이 없던 코인은 `spawnTick = 복원 틱`(복원 시점부터 수명 시작), 넉백 필드는 0, 선택 대기 중이던 판은 `choiceId` 새로 발급·`choiceWaitTicks = 0`. 기본값을 정할 수 없는 변경이면 마이그레이션 대신 **배수(drain)**: 활성 판이 없을 때만 배포([D4](#d4-규칙-변경-배포-절차)).
+- **`engineVersion`·`balanceHash`가 다를 때:** `src/core/sim/compat.js`의 **호환 표**(복원해도 되는 `(저장 버전 → 현재 버전)` 조합)에 있으면 이어서 진행하고 로그를 남긴다. 표에 없으면 현행 실패 경로(보존 후 `save_failed`)를 따른다. “로그만 남기고 계속”은 명시적으로 호환되는 조합에만 적용한다.
+- **v1 리더 제거 조건:** “한 릴리스 경과”가 아니라 ① v1 쓰기 코드가 마지막으로 동작한 뒤 3,900초 이상 지났고 ② `event:run:*` 키를 스캔(운영 스크립트, S3b에 포함)해 v1이 0개일 때.
+- **테스트(S3a/S3b, Redis 통합, CI의 Redis 서비스 사용):** 신 리더의 v1·v2 왕복, 플래그 꺼짐일 때 쓴 값을 **구 리더(현행 `restore`를 테스트에 고정 복사)**가 읽음, 구 리더가 v2를 만나면 원본이 실패 해시에 보존됨, 모르는 버전 보존.
 
 ---
 
@@ -246,101 +305,114 @@ if (Number.isFinite(savedState)) state = savedState | 0;
 
 ### 5.0 모든 단계의 공통 규칙
 
-- **게임이 항상 동작한다.** 각 단계가 끝나면 일반 게임과 이벤트 게임을 둘 다 플레이할 수 있어야 한다. 큰 전환(S6, S9)은 URL 플래그 `?engine=core`로 감싼다.
-- **동일성 테스트(골든 리플레이).** S1에서 만드는 하네스를 쓴다.
-  - 픽스처: `tests/core/golden/*.json` = `{ seed, mode, ticks, inputs: [[tick, mask]], commands: [[tick, cmd]], expected: { hashes: { "600": "…", "6000": "…" }, result } }`
-  - 해시: `serialize()`를 키 정렬된 JSON으로 만든 뒤 sha256(`node:crypto`)
-  - 실행: `npm test`(루트, `tests/**/*.test.js`), 이벤트 서버 쪽은 `event-server/*.test.js`(Docker 이미지 안에서 실행되므로 `src/core/`만 import한다)
-  - 재기록: `node scripts/record-golden.mjs`. **골든 해시가 바뀌는 PR은 설명에 “규칙 변경: 골든 재기록”과 이유를 적는다.** 해시가 바뀌면 안 되는 단계(리팩터링)에서 바뀌면 실패로 본다.
-- **체크포인트 왕복.** N틱 진행 → 직렬화 → 복원 → M틱 진행한 결과가 N+M틱을 한 번에 진행한 결과와 같은 해시인지 확인한다(지금 있는 150틱 테스트를 하네스로 일반화).
-- **규칙이 바뀌는 단계(S4, S7, S8)는 이벤트 진행 시간 밖에 배포**한다([D4](#d4-규칙-변경-배포-시점)).
+- **게임이 항상 동작한다.** 큰 전환(S6b~S9)은 URL 플래그 `?engine=core`로 감싼다.
+- **비교 표현(canonical state).** S1에서 `canonicalV1(core)`를 정의한다. 원시 체크포인트가 아니라 **두 구현이 공통으로 내보낼 수 있는, 버전이 고정된 투영**이다.
+  - 포함: `elapsed`(원래 실수 그대로), `score`, `kills`, `player`, `cells`, 적·적탄·셀탄·코인·아이템(배열 순서, 게임 상태 필드만), `nextEnemyId`, `nextEntityId`, `nextItemKillThreshold`, `spawnAccumulator`, `pendingChoice`, `attackUpgradeCount`, `finished`, `randomState`(int32 정규화).
+  - 제외: `version`, `tick`, `engineVersion`, `balanceHash`, 입력 표현, 렌더 전용 필드.
+  - 해시: 키 정렬 JSON의 sha256(`node:crypto`, 테스트 전용).
+  - 규칙이 바뀌어 새 상태가 생기면 `canonicalV2`를 추가하고, 그 단계부터 골든은 v2로 기록한다. v1 투영은 해당 필드가 있는 동안 계속 계산 가능해야 한다.
+- **원시 형식 호환은 따로 확인한다.** 체크포인트 왕복, 구 리더 호환([4.4](#44-체크포인트-읽기쓰기롤백-계약)), 결과 페이로드(`state` 형식, `play_seconds` 반올림 경계: 3599.995초 같은 값)는 각각의 계약 테스트로 확인한다.
+- **골든 픽스처의 유효성.** 픽스처마다 `expect`에 ① 목표 틱까지 생존 여부 ② 예약한 명령이 실제로 적용됐는지(`accepted` 및 결과 상태)를 함께 적고 검증한다. 그냥 진행해서는 닿기 어려운 상황(선택 대기, 보스 직전, 2^53 근처 난수 상태)은 **고정된 초기 체크포인트**에서 시작한다(`start.kind = "checkpoint"`).
+- **재기록 규칙.** `node scripts/record-golden.mjs`. 골든이 바뀌는 PR은 설명에 “규칙 변경: 골든 재기록”과 바뀐 규칙 목록을 적는다. 리팩터링 단계에서 바뀌면 실패다.
+- **규칙이 바뀌는 단계(S4a/b/c, S7, S8)는 [D4](#d4-규칙-변경-배포-절차) 절차로 배포**한다.
 
 ### S0. 난수 넘침 수정
-
-- **범위:** `random.js`의 `|0`, 복원 시 정규화. 체크포인트 버전은 유지.
-- **파일:** `src/core/random.js`, `event-server/shared-core.test.js`(또는 새 `tests/core/random.test.js`).
-- **하지 않을 것:** 다른 규칙 변경, 버전 올림.
-- **완료 조건:** [4.2](#42-처리-방법)의 검증 3개 통과. 기존 `event-server` 테스트 전부 통과. CI 3개 잡 초록.
-- **동일성:** 구현 비교 테스트(구현 2개, 같은 출력).
+- **범위:** `|0`, 복원 시 정규화. 체크포인트 형식 유지.
+- **파일:** `src/core/random.js`, `tests/core/random.test.js`(새, 구 구현 복사본 포함).
+- **완료 조건:** [4.2](#42-처리-방법) 검증 4개. 기존 테스트 전부, CI 3잡 통과.
 
 ### S1. 결정성 하네스와 이벤트 코어 기준값
-
-- **범위:** 골든 리플레이 하네스, 안정 해시, 기록 스크립트, 현재 `EventGameCore` 기준 골든 3개(짧은 판 600틱, 업그레이드 선택 포함 6,000틱, 체크포인트 왕복). 운영 코드는 바꾸지 않는다.
-- **파일:** `tests/core/replayHarness.js`(새), `tests/core/golden/*.json`(새), `tests/core/golden.test.js`(새), `scripts/record-golden.mjs`(새). `EventGameCore`에 `inputMask` 변환이 필요하면 테스트 쪽 헬퍼로 처리한다.
-- **완료 조건:** `npm test`에서 골든 테스트 통과. 같은 픽스처를 두 번 실행해도 해시가 같다. 의도적으로 `balance` 값 하나를 바꾸면 테스트가 실패하는지 수동으로 확인하고 PR 설명에 적는다.
-- **동일성:** 이 단계가 기준선이다.
+- **범위:** 리플레이 형식([2.4](#24-리플레이-기록-계약)) 재생기, `canonicalV1`, 기록 스크립트, 골든: ① 600틱 기본 ② 선택이 적용되는 판(파편 위치로 이동하는 입력 + `choose`) ③ 고정 초기 체크포인트에서 시작하는 장기 난수 상태 ④ 체크포인트 왕복(N틱 → 직렬화 → 복원 → M틱 = N+M틱). 운영 코드 변경 없음.
+- **파일:** `tests/core/replayHarness.js`, `tests/core/canonical.js`, `tests/core/golden/*.json`, `tests/core/golden.test.js`, `scripts/record-golden.mjs`(모두 새).
+- **완료 조건:** 각 골든의 유효성 조건(생존, 명령 적용) 통과. 두 번 실행해도 해시가 같음. `balance` 값 하나를 바꾸면 실패함을 수동 확인하고 PR에 기록.
 
 ### S2. 밸런스 수치를 한 파일로
+- **범위:** `src/core/balance.js`([2.6](#26-밸런스-수치의-위치)). 값을 옮기기만 하고 바꾸지 않음. 두 경로가 따로 계산하던 값은 사용 경로별로 출처를 표로 남기고 하나로 묶음. `balanceHash()` 추가.
+- **파일:** `src/core/balance.js`(새), `src/config/constants.js`, `src/core/*.js`, `event-server/game-core.js`, `src/systems/magnetSystem.js` 등 지역 상수 파일.
+- **완료 조건:** 골든 불변. 깊은 freeze 테스트. `balance.js`가 아무것도 import하지 않음을 테스트로 확인. `vite build`·`test:assets`·Docker 이미지 테스트 통과.
 
-- **범위:** `src/core/balance.js` 생성. `constants.js`의 게임플레이 값과 `game-core.js`·`enemyRules.js`·`movement.js`·`cellRules.js`·`collisionRules.js`·`magnetSystem.js`의 하드코딩 숫자를 옮긴다. `constants.js`는 같은 이름으로 다시 export한다. `balanceHash()` 추가.
-- **파일:** `src/core/balance.js`(새), `src/config/constants.js`, `src/core/*.js`, `event-server/game-core.js`, `src/systems/magnetSystem.js`.
-- **하지 않을 것:** 값 변경. 렌더 상수 이동.
-- **완료 조건:** 골든 해시가 바뀌지 않는다. `vite build`와 `test:assets` 통과. 이벤트 서버 Docker 이미지 테스트 통과(파일이 `src/core/` 아래에 있으므로 Dockerfile 변경 없음).
-- **동일성:** S1 골든 그대로.
+### S3a. 코어 시뮬레이션 모듈 추출 + 체크포인트 dual-reader
+- **범위:** `EventGameCore` 로직을 `src/core/sim/`로 옮겨 [2.3](#23-코어-인터페이스초안) 인터페이스로 만든다. **틱 내 호출 순서와 실수 누적 경과 시간은 현행 그대로.** 정수 `tick`은 부가 필드로 둔다. 명령은 현행처럼 즉시 적용하고 기록만 before-step으로 남긴다. `EventGameCore`는 어댑터. 체크포인트 v1·v2 읽기, **v1 쓰기**(플래그 꺼짐). 순수성 검사 테스트(전이 의존 포함). 호환 표 `compat.js`.
+- **파일:** `src/core/sim/{index,step,checkpoint,compat}.js`(새), `event-server/game-core.js`, `event-server/server.js`(버전 처리), 테스트.
+- **완료 조건:** `canonicalV1` 골든 불변. [4.4](#44-체크포인트-읽기쓰기롤백-계약)의 Redis 통합 테스트 중 S3a 해당 항목. 결과 페이로드·`play_seconds` 경계 테스트. `server.test.js` 통과.
 
-### S3. 코어 시뮬레이션 모듈 추출
+### S3b. 체크포인트 v2 쓰기 켜기
+- **범위:** `EVENT_CHECKPOINT_WRITE_V2` 기본값을 켬. v1 잔존 키 스캔 스크립트. 롤백 하한(S3a)을 `event-server/README.md`에 기록.
+- **완료 조건:** v2 왕복, 구 리더가 v2를 만나면 원본 보존 테스트. 배포는 [D4](#d4-규칙-변경-배포-절차) 절차와 무관(규칙 불변)하지만 S3a가 운영에 먼저 배포돼 있어야 함.
 
-- **범위:** `EventGameCore`의 로직을 `src/core/sim/`로 옮겨 `createSim` 인터페이스([2.2](#22-코어-인터페이스초안))로 만든다. 정수 `tick` 필드, 입력 비트마스크, `command`, `drainEvents`, `view`를 추가한다. `EventGameCore`는 어댑터로 남긴다. 체크포인트 v2 읽기(v1→v2 마이그레이션)를 추가하고, v2 쓰기는 환경변수 `EVENT_CHECKPOINT_WRITE_V2`로 켠다(기본 꺼짐, 다음 배포에서 켬). 코어 디렉터리에서 `Math.random`·`Date`·`performance`·`Phaser`를 쓰지 않는지 검사하는 테스트를 추가한다.
-- **주의:** 경과 시간은 이 단계에서도 **기존처럼 실수를 누적**한다(`elapsed += 0.05`). 정수 틱에서 계산하도록 바꾸면 부동소수 하위 비트가 달라져 골든이 깨지므로 S4로 미룬다.
-- **파일:** `src/core/sim/index.js`, `src/core/sim/step.js`, `src/core/sim/checkpoint.js`(새), `event-server/game-core.js`, `event-server/server.js`(버전 처리만), 테스트.
-- **완료 조건:** 골든 해시가 바뀌지 않는다. v1 체크포인트 픽스처(실제 형식, gzip+Base64 봉투 포함)를 v2 코드가 복원한다. v2 쓰기를 켠 상태에서 체크포인트 왕복 테스트 통과. `server.test.js` 통과.
-- **동일성:** S1 골든 + 체크포인트 v1 픽스처.
+### S4a. 생성·이동 규칙 통일 (골든 재기록)
+- **범위:**
+  - 슈터 생성(상한·주기), 엔드리스 HP 보너스, 스폰 시 속도 계수·정수화, 컬링.
+  - 스폰 위치: 논리 화면(`balance.view`, 960×540 시작, [D6](#d6-논리-화면과-체감-변화-허용-범위)) 가장자리 + 마진.
+  - **분리 계산은 2단계 이동**: 모든 적의 방향을 틱 시작 좌표로 계산한 뒤 한꺼번에 적용한다(현행 이벤트의 순차 갱신과 다르고, 일반 게임의 동시 갱신과 같음). 격자는 틱 시작 좌표로 한 번 만들고 그 틱 안에서는 다시 만들지 않는다. 셀 크기는 최대 분리 반경(96px) 이상으로 하거나, 조회 범위를 `ceil(r / cellSize)`칸으로 정해 72·96px 후보가 빠지지 않게 한다. 후보는 배열 인덱스 순으로 합산한다.
+  - 슈터끼리 96px 추가 분리, 슈터 탄-적 상호작용(사라짐 + 넉백, 발사자 제외, 피해 없음). 탄이 한 틱에 여러 적과 겹치면 **배열 순서상 첫 적**에만 적용.
+  - 경과 시간을 `tick / TICK_HZ`로 계산(클리어 판정 틱 변화, [2.3](#23-코어-인터페이스초안)).
+- **완료 조건:** 새 골든(`canonicalV2`). 항목별 단위 테스트(슈터 상한, 격자 경계에 걸친 적, 96px 경계, 동거리 tie-break). 적 600마리 1틱 처리 시간 벤치(S3a 대비 회귀 경고). 이벤트 판 수동 플레이.
 
-### S4. 이벤트 코어 규칙을 일반 게임 규칙에 맞춤 (보스·뱃지 제외)
+### S4b. 전투·보상 규칙 통일 (골든 재기록)
+- **범위:**
+  - 넉백: 0.12초는 20Hz에서 2.4틱이므로 `knockbackUntilTick = tick + ceil(0.12 × TICK_HZ)` = **3틱(0.15초)**으로 정한다. 부분 틱 처리는 하지 않는다.
+  - 셀 탄의 비목표 명중(지나가는 경로의 다른 적. 배열 순서상 첫 적), 판정 반경을 엔티티 크기별 값으로.
+  - **빠른 탄은 선분-원 판정**(이전 위치 → 현재 위치)으로 처리한다. 플레이어는 틱 시작 위치로 고정해서 본다(상대 이동은 다루지 않음). 판정 순서: 적탄은 플레이어 → 다른 적 순, 셀 탄은 목표 → 비목표 순.
+  - 코인 수명과 ±4 지터, 파편 정수 좌표·활성 상한 3·임계 갱신(성공: 이전 임계 + 간격, 실패: 현재 킬 + 간격), 점수 우회 구조 제거.
+  - 선택 대기 중 시간 정지는 **여기서 하지 않는다**(S4c).
+- **완료 조건:** 새 골든. 항목별 단위 테스트(넉백 3틱, 고속 탄이 판정 반경을 건너뛰지 않음, 맵 가장자리 탄, 파편 상한 도달 시 임계 이월).
 
-크기가 커서 두 PR로 나눈다. 둘 다 **의도적으로 골든을 재기록**한다.
+### S4c. 이벤트 선택 프로토콜과 선택 정지 (골든 재기록)
+현재 이벤트에는 선택 UI가 없어 대기가 풀리지 않는다. 선택 정지는 UI·프로토콜이 배포된 뒤에만 켠다.
+- **프로토콜:** 서버 `state`/`ready`에 `pendingChoice: { choiceId, options: [{ id, disabled }] }`를 포함. 클라이언트는 `{ type: "choice", choiceId, choice }` 전송. 서버는 `choiceId`가 현재 값과 같고 선택지가 유효할 때만 승인하고, `choiceResolved` 이벤트를 보냄. 재접속하면 `ready`의 `pendingChoice`로 UI를 복원.
+- **규칙(코어):**
+  - 아이템을 먹는 순간 **유효한 선택지가 하나도 없으면** 대기를 만들지 않고 아이템만 소비한 뒤 `choiceSkipped` 이벤트.
+  - 선택 대기 중에는 시간이 멈춤(`mode` 공통). 대신 `choiceWaitTicks`가 `step`마다 1씩 증가.
+  - `balance.modes.event.choiceTimeoutTicks`(제안: 300틱 = 15초)에 닿으면 **고정 순서 `cell_count → attack → hp` 중 첫 유효 선택지**를 자동 적용하고 `choiceResolved{auto: true}`. 일반 모드는 시간 제한 없음.
+  - 수동 정지·재접속 대기 중에는 `step`이 없으므로 `choiceWaitTicks`도 늘지 않음([D1](#d1-이벤트-모드의-규칙-범위와-정지-정책)).
+  - 명령 큐 적용(before-step)으로 전환. 정지 중 들어온 선택은 재개 후 첫 `step` 직전에 적용.
+  - 체크포인트에 `choiceId`, `choiceWaitTicks` 저장(새 버전 + 마이그레이션).
+- **배포 순서:** ① 클라이언트(UI, `choiceId` 없는 기존 서버와도 동작) → ② 서버(프로토콜 + 정지). 두 PR로 나눠도 됨.
+- **파일:** `src/core/sim/choice.js`(새), `event-server/server.js`, `src/scenes/EventGameScene.js`(이후 `RemoteSimDriver`), 선택 오버레이 재사용부.
+- **완료 조건:** 통합 테스트(실제 WebSocket + Redis): 선택 → 승인, 잘못된 `choiceId` 거절, 유효 선택 0개 건너뛰기, 타임아웃 자동 선택, 대기 중 서버 재시작 후 UI 복원과 `choiceWaitTicks` 유지, 정지 중 선택. 이벤트 판 수동 플레이에서 파편을 여러 번 먹을 수 있음.
 
-- **S4a 생성·이동:** 슈터 생성(상한·주기), 엔드리스 HP 보너스, 스폰 시 속도 계수 처리, 공간 격자 분리(합산 순서는 배열 순서), 컬링, 스폰 위치(**고정 논리 화면 크기** `balance.spawn.viewHalfWidth/Height`를 기준으로 한 가장자리 + 마진. [D6](#d6-일반-게임-체감-변화-허용-범위)), 경과 시간을 `tick * TICK_SECONDS`로 계산.
-- **S4b 전투·보상·선택:** 넉백, 판정 반경을 크기별 값으로, 코인 수명과 ±4 지터, 파편 상한과 실패 시 이월, 업그레이드 선택 중 시간 정지 규칙([D1](#d1-이벤트-모드의-규칙-범위) 결과에 따름), 점수 “더했다 빼기” 제거(점수는 코인 획득 시에만 증가).
-- **파일:** `src/core/sim/*`, `src/core/enemyRules.js`, `src/core/balance.js`, 골든 픽스처.
-- **완료 조건:** 새 골든 통과. 일반 게임 규칙과 맞춘 항목마다 단위 테스트 1개 이상(예: “슈터 상한을 넘지 않는다”, “넉백 0.12초 동안 추적하지 않는다”). 600마리 기준 1틱 처리 시간이 S3 대비 늘지 않는다(간단한 벤치 테스트, 경고만). 이벤트 판 수동 플레이 확인.
-- **동일성:** 재기록한 골든. PR 설명에 바뀐 규칙 목록을 적는다.
+### S5. 스냅샷 렌더러와 원격 드라이버 추출
+- **범위:** `EventGameScene`의 스프라이트 동기화를 `src/render/snapshotRenderer.js`로, 소켓·재연결·상태 수신·명령 송신을 `RemoteSimDriver`로 옮긴다. 공용 렌더 필드(`SimView`)를 정한다. 서버 전송 한도는 유지하되 **플레이어와 가까운 순으로 자르도록** 변경(결과 `state`의 형식은 유지). `events` 필드와 `(tick, seq)` 중복 제거, 재연결 초기화. 보간은 현행 지수 추종 유지.
+- **의존:** 순수 렌더 추출은 S4와 병렬 가능. `events` 전송은 S3a 이벤트 계약 이후, 선택 UI 표시는 S4c 이후.
+- **완료 조건:** 가짜 Phaser 객체 테스트(스냅샷 A→B에서 생성·이동·제거). 적 121마리 이상일 때 가까운 120마리가 전송됨. 이벤트 중복·재연결 테스트. 이벤트 판 수동 플레이에서 화면 차이 없음.
 
-### S5. 스냅샷 렌더러 추출
+### S6a. 로컬 드라이버·입력·기록 하네스 (씬 변경 없음)
+- **범위:** `LocalSimDriver`([2.5](#25-프런트와-이벤트-서버가-같은-코어를-쓰는-방식) 프레임 정책), `inputAdapter`, `replayRecorder`. 가짜 시계와 가짜 입력으로만 검증.
+- **완료 조건:** 같은 `delta` 수열 → 같은 틱 수, 상한 도달 시 누산 시간 폐기, 정지·탭 복귀 시 초기화, 기록을 Node 재생기로 돌리면 같은 비교 표현 해시.
 
-- **범위:** `EventGameScene`의 스냅샷→스프라이트 동기화 코드를 `src/render/snapshotRenderer.js`로 옮긴다. 이벤트 화면은 그대로 동작해야 한다. 서버가 스냅샷과 함께 `events`를 보낼지 결정해서 반영한다(추천: 보낸다. 사운드 타이밍이 정확해진다).
-- **파일:** `src/render/snapshotRenderer.js`(새), `src/scenes/EventGameScene.js`, `event-server/server.js`(events 필드 추가 시), `tests/frontend/snapshotRenderer.test.js`(새, `tests/frontend/fakes.js` 활용).
-- **완료 조건:** 가짜 Phaser 객체로 “스냅샷 A → B 적용 시 스프라이트 생성·이동·제거”를 검증하는 테스트 통과. 이벤트 판 수동 플레이에서 화면 차이 없음.
-- **동일성:** 골든 영향 없음(코어 미변경).
-
-### S6. 일반 게임을 코어로 구동 (플래그, 기본 꺼짐)
-
-- **범위:** `LocalSimDriver`, `inputAdapter`, `playLogSystem`을 추가한다. `?engine=core`일 때 `GameScene`이 Phaser 물리·스폰 타이머·system 규칙 호출을 끄고 코어와 `SnapshotRenderer`로 동작한다. 코어 이벤트에 사운드·HUD·연출을 연결한다. 보스·뱃지는 아직 코어에 없으므로 플래그 모드에서는 빠진다(PR 설명에 적는다).
-- **파일:** `src/engine/simDriver.js`, `src/engine/inputAdapter.js`, `src/systems/playLogSystem.js`(새), `src/scenes/GameScene.js`, `tests/frontend/simDriver.test.js`(새).
-- **완료 조건:** 가짜 시계 테스트: 같은 `delta` 수열 → 같은 틱 수, 같은 입력 기록 → Node에서 직접 돌린 결과와 같은 해시. 플래그 없이 기존 게임이 그대로 동작(`test:assets` 포함). 플래그를 켜고 15분 클리어까지 수동 플레이.
-- **동일성:** 브라우저 드라이버 결과 = Node 골든.
+### S6b. 일반 게임 플래그 모드 (`?engine=core`, 기본 꺼짐)
+- **범위:** 플래그일 때 `GameScene`이 물리·스폰 타이머·system 규칙 호출을 끄고 `LocalSimDriver` + `SnapshotRenderer`로 동작. 선택 UI를 `enqueue`로 연결, HUD 어댑터(`SimView` 읽기), 결과 어댑터, `playLogSystem`(분당 스냅샷·피해 메타데이터) 연결. 보스·뱃지는 아직 없음(PR 설명에 명시).
+- **완료 조건:** 레거시 경로 그대로 동작(`test:assets` 포함). 브라우저 동작 테스트(선택, 일시정지·탭 복귀, 리사이즈, 15분 클리어, 사망). 플레이 로그 필드가 레거시와 같은 형식.
 
 ### S7. 뱃지를 코어로
+- **범위:** 뱃지 효과·장착·슬롯 해금, 명령 `badgeDraw`·`badgeSkip`·`badgeEquip`과 결과 이벤트. 뽑기 결과는 코어 RNG, 애니메이션은 씬의 연출 난수. 레거시 `badgeSystem`은 그대로 둠. 이벤트 사용 여부는 `balance.modes.event.badges`(기본 꺼짐, [D1](#d1-이벤트-모드의-규칙-범위와-정지-정책) 승인 후 켬).
+- **완료 조건:** 뱃지별 단위 테스트, 뽑기→건너뛰기→장착 골든, 모드별(일반 플래그·레거시·이벤트 꺼짐/켜짐) 테스트. 이벤트에서 켜는 배포는 오너 승인과 이벤트 수동 검증 후.
 
-- **범위:** 뱃지 효과·장착 규칙·슬롯 해금을 코어로 옮기고 `command({ type: "equipBadge" })`를 추가한다. 플래그 모드의 뱃지 UI를 명령으로 연결한다. 이벤트 모드 사용 여부는 `balance.modes.event.badges`로 정한다([D1](#d1-이벤트-모드의-규칙-범위)).
-- **파일:** `src/core/sim/badges.js`(새), `src/core/badgeRules.js`, `src/systems/badgeSystem.js`(표시 부분만 남김), 오버레이 연결부.
-- **완료 조건:** 뱃지별 단위 테스트, 뱃지 장착 골든 1개 추가, 플래그 모드 수동 확인.
-
-### S8. 보스를 코어로 (두 PR)
-
-- **S8a:** 등장 조건, HP·보상(`bossRules`), 이동, 접촉 피해, 처치 보상.
-- **S8b:** 패턴·보스 탄·쿨다운 배수, 드랍(파칭코 티켓, 포션), 파칭코 결과 추첨(`command({ type: "pachinko" })`). Phaser `delayedCall`·트윈 기반 타이밍은 틱 타이머로 바꾼다.
-- **파일:** `src/core/sim/boss.js`(새), `src/systems/bossSystem.js`(렌더·연출만 남김), `src/core/bossRules.js`.
-- **완료 조건:** 보스 등장 골든(처치 수를 빨리 채우는 시나리오), 패턴별 단위 테스트, 플래그 모드에서 보스 3마리 이상 수동 확인.
+### S8a·S8b. 보스를 코어로
+- **S8a:** 등장 조건, 스폰 위치(논리 화면 기준), HP·보상, 이동, 접촉, 처치 보상.
+- **S8b:** 패턴·발동 조건(논리 가시 영역 + 마진 96px), 보스 탄, 쿨다운 배수, 드랍, 파칭코 티켓과 `pachinko` 명령. 틱 타이머로 대체.
+- 레거시 `bossSystem` 유지. 이벤트 사용 여부는 `balance.modes.event.bosses`.
+- **완료 조건:** 보스 직전 고정 체크포인트에서 시작하는 골든, 패턴별 단위 테스트, 플래그 모드에서 보스 3마리 이상 수동 확인, 모드별 테스트.
 
 ### S9. 기본값 전환
-
-- **범위:** 일반 게임의 기본 엔진을 코어로 바꾼다. 이전 경로는 `?engine=legacy`로 한 릴리스 동안 남긴다. 결과에 `engine_version`·`balance_hash`·시드를 포함한다(제출 형식은 랭킹 문서 결정을 따름).
-- **완료 조건:** 오너 플레이 테스트 통과([D6](#d6-일반-게임-체감-변화-허용-범위)). 저사양 기기에서 프레임 확인(적 600마리, 60fps 목표, 최소 30fps).
+- **범위:** 일반 게임 기본 엔진을 코어로, `?engine=legacy`를 한 릴리스 유지. 결과에 시드·`engine_version`·`balance_hash` 포함 여부는 랭킹 문서 결정을 따름.
+- **완료 조건:** 오너 플레이 승인([D6](#d6-논리-화면과-체감-변화-허용-범위)). 랭킹·플레이 로그 계약 테스트. 적 600마리 표시·성능(저사양 기기 최소 30fps, 목표 60fps).
 
 ### S10. 구 규칙 코드 삭제
-
-- **범위:** `src/systems/*`의 규칙 코드, 미사용 함수(`updateCellCountByKills` 등), `?engine=legacy`, `constants.js`의 재export, v1 체크포인트 읽기(v2 도입 후 한 릴리스가 지났다면)를 삭제한다. `GameScene`은 [3.2](#32-씬에-남을-것-gamescene--eventgamescene) 범위만 남긴다.
-- **완료 조건:** 골든 해시가 바뀌지 않는다. `GameScene.js`에서 `physics.add.overlap`, `time.addEvent`(스폰), 게임 상태를 바꾸는 `setData` 호출이 없다.
+- **범위:** `src/systems/*` 규칙 코드, 미사용 함수, `?engine=legacy`, `constants.js` 재export, 조건을 만족하면 v1 리더([4.4](#44-체크포인트-읽기쓰기롤백-계약)).
+- **완료 조건:** 골든 불변. `GameScene.js`에 `physics.add.overlap`, 스폰용 `time.addEvent`, 게임 상태를 바꾸는 `setData`가 없음. 지원 중인 체크포인트 버전과 활성 판 정리(잔존 키 스캔 결과)를 PR에 기록.
 
 ### 단계 의존 관계
 
 ```
-S0 ─ S1 ─ S2 ─ S3 ─ S4a ─ S4b ─┬─ S6 ─ S7 ─ S8a ─ S8b ─ S9 ─ S10
-                               └─ S5 ──┘
+S0 ─ S1 ─ S2 ─ S3a ─ S3b
+               └──── S4a ─ S4b ─ S4c ─┬─ S6b ─ S7 ─ S8a ─ S8b ─ S9 ─ S10
+          S5(렌더 추출) ──────────────┤
+          S6a ────────────────────────┘
 ```
 
-S5는 S4와 병렬로 진행할 수 있다. S6은 S5가 끝나야 시작한다.
+S5의 순수 렌더 추출과 S6a는 S3a 이후 S4와 병렬로 진행할 수 있다. S3b는 S3a 배포 뒤 아무 때나 가능하다.
 
 ---
 
@@ -348,54 +420,101 @@ S5는 S4와 병렬로 진행할 수 있다. S6은 S5가 끝나야 시작한다.
 
 ### 6.1 위험
 
-| 위험 | 영향 | 대응 |
-|---|---|---|
-| 일반 게임 체감 변화(물리 엔진 → 반경 판정, 가변 프레임 → 고정 틱, 화면 크기 기반 스폰 → 고정 논리 화면) | 손맛이 달라짐 | 플래그 단계(S6~S8)에서 비교 플레이, 반경·마진은 `balance.js`에서 조정 |
-| 20Hz 틱에서 빠른 탄이 판정을 건너뜀 | 슈터 탄 최대 약 540px/s면 틱당 27px 이동. 판정 반경(20px)보다 커서 빠져나갈 수 있음 | 탄은 선분-원 판정(이전 위치→현재 위치)으로 처리. S4b 완료 조건에 포함 |
-| 브라우저 메인 스레드 부하 | 코어와 렌더가 같은 스레드에서 돎. 적 600마리 | 공간 격자(S4a), 프레임당 최대 틱 수 상한. 필요하면 나중에 Web Worker로 이동(인터페이스가 직렬화 가능하므로 가능) |
-| 이벤트 서버 비용 | 지금 분리 연산이 O(n²) | S4a의 격자로 개선. 벤치 테스트로 회귀 감시 |
-| 보스 이식 난이도 | 945줄, Phaser 시간·트윈에 강하게 묶여 있음 | S8을 두 PR로 나누고 패턴별 단위 테스트 |
-| 이식 중 규칙이 세 벌이 됨 | 레거시 / 코어(플래그) / 이벤트가 잠시 공존 | S6~S9를 짧게 유지. 레거시에는 버그 수정만 하고 밸런스 변경은 `balance.js`에만 함 |
-| 배포 중 체크포인트 비호환 | 진행 중 이벤트 판 복원 실패 → 아카이브 | v2 읽기 먼저, 쓰기 나중(2단계 배포), 규칙 변경 배포는 이벤트 시간 밖 |
-| JS 엔진 간 부동소수 차이 | 브라우저 결과를 서버에서 재현하려 할 때만 문제 | [D3](#d3-일반-게임-점수-검증-방식)에서 검증을 하지 않기로 하면 영향 없음 |
-| 이벤트 서버 이미지에 없는 파일 import | 코어가 `src/core/` 밖(예: `src/config/` 다른 파일)을 import하면 서버 부팅 실패 | 코어는 `src/core/`와 `src/config/constants.js`만 import한다는 규칙 + CI Docker 테스트(이미 있음) |
+| 위험 | 대응 |
+|---|---|
+| 일반 게임 체감 변화(물리 → 반경·선분 판정, 가변 프레임 → 고정 틱, 화면 크기 → 논리 화면) | 플래그 단계(S6b~S8)에서 비교 플레이, 수치는 `balance.js`에서 조정, S9는 오너 승인 조건 |
+| 20Hz에서 빠른 탄이 판정을 건너뜀(최대 약 540px/s → 틱당 27px) | S4b 선분 판정 |
+| 넉백 0.12초 → 3틱(0.15초)로 반올림 | S4b에서 명시, 플레이 테스트로 확인 |
+| 브라우저 메인 스레드 부하(적 600마리) | 격자(S4a), 프레임당 최대 틱 수, 필요 시 Web Worker(인터페이스가 직렬화 가능) |
+| 이벤트 서버 비용(현행 O(n²) 분리) | S4a 격자, 벤치로 회귀 감시 |
+| 원격 스냅샷 개수 제한으로 근접 위험 요소가 안 보임 | S5 거리순 절단 |
+| 보스 이식 난이도(945줄, Phaser 시간·카메라 의존) | S8을 둘로, 논리 가시 영역(D6) |
+| 이식 중 규칙이 세 벌(레거시 / 코어 플래그 / 이벤트) | S6b~S9를 짧게, 밸런스 변경은 `balance.js`에서만, 레거시에는 버그 수정만 |
+| 체크포인트 비호환으로 진행 중 판이 `save_failed`로 끝남 | [4.4](#44-체크포인트-읽기쓰기롤백-계약) 읽기/쓰기 분리, 롤백 하한, Redis 통합 테스트 |
+| 선택 정지를 UI 없이 켜면 판이 멈춤 | S4c에서 프로토콜·UI·건너뛰기·타임아웃을 함께, 클라이언트 먼저 배포 |
+| 런타임 간 부동소수 차이 | 결정성 계약을 동일 런타임으로 한정(2.2) |
+| 이벤트 서버 이미지에 없는 파일 import | 코어는 `src/core/`만 import(`constants.js` 역참조 금지), CI Docker 테스트 |
 
 ### 6.2 선택지
 
-#### D1. 이벤트 모드의 규칙 범위
-- (A) **추천:** 일반 게임과 같은 규칙(보스·뱃지·파칭코·슈터 포함). 모드 차이는 `balance.modes.event` 데이터(60분 상한, 일시정지 1회 등)로만 둔다. 업그레이드 선택 중에는 시간이 멈추되 이벤트 모드에만 선택 제한 시간(예: 15초, 초과 시 자동 선택)을 둔다. 서버에서 시간을 무한히 멈추는 악용을 막기 위해서다.
-- (B) 이벤트는 단순화한 부분집합(보스·뱃지 없음)을 유지하고 차이를 데이터 플래그로 명시한다.
-- 현재 차이(슈터 미생성 등)가 의도인지 실수인지도 함께 확인이 필요하다.
+#### D1. 이벤트 모드의 규칙 범위와 정지 정책
+- **규칙 범위:** (A) **추천:** 일반 게임과 같은 규칙을 목표로 하되 뱃지·보스는 `balance.modes.event`의 스위치로 두고, S7·S8 이후 오너 승인과 이벤트 수동 검증을 거쳐 켠다. (B) 이벤트는 보스·뱃지 없는 부분집합으로 고정.
+- **정지 정책(세 종류):**
+  | 종류 | 현재 | 추천 |
+  |---|---|---|
+  | 수동 일시정지 | 무제한 | 무제한 유지. 이벤트 마감은 실제 시각 60분이라 정지는 플레이어 자신의 시간을 쓸 뿐 이득이 없음 |
+  | 재접속 대기 | 1회(`pauseUsed`), 두 번째 끊김이면 종료 | 유지 |
+  | 선택 대기 | 정지 아님(그리고 UI 없음) | 정지 + `choiceTimeoutTicks`(시뮬레이션 틱) 후 자동 선택 |
+- **우선순위:** 재접속 대기 > 수동 정지 > 선택 대기. 앞의 둘이 걸려 있으면 `step`이 없으므로 선택 타이머도 멈춘다. 서버 재시작 때는 체크포인트의 `choiceWaitTicks`로 이어간다. 다른 기기 동시 접속은 지금처럼 거절한다.
+- 현재 차이(슈터 미생성 등)가 의도였는지도 확인이 필요하다.
 
 #### D2. 틱 레이트
-- (A) **추천:** 20Hz(현재 서버와 같음) + 렌더 보간 + 탄 선분 판정. 서버 비용이 가장 낮고 기존 이벤트 동작과 이어진다.
-- (B) 30Hz 또는 60Hz. 판정은 정확해지지만 서버 CPU가 1.5~3배로 늘고 이벤트 밸런스가 바뀐다.
+- (A) **추천:** 20Hz로 시작. 기존 이벤트와 호환되고 서버 비용이 가장 낮다. 탄은 선분 판정, 넉백은 3틱. 일반 게임의 감각과 탄 통과 여부는 S6b 브라우저 테스트로 판단하고, 그때 바꿀 수 있다.
+- (B) 30/60Hz. 비용은 대략 1.5~3배로 **추정**(측정 전). 바꾸려면 S4a 전에 벤치로 측정한다.
 
-#### D3. 일반 게임 점수 검증 방식
-- (A) **추천(당분간):** 일반 게임 결과는 지금처럼 클라이언트를 신뢰한다. 다만 시드·입력 기록·`engine_version`을 결과와 함께 남길 수 있게 해 둔다.
-- (B) 서버에서 입력 리플레이로 검증한다. 엔진 간 부동소수 차이 때문에 결정적 수학(삼각함수 테이블, 고정소수점)이 필요하고 작업량이 크다.
-- 랭킹 문서의 결정에 따른다([열린 질문](#7-열린-질문) Q1).
+#### D3. 일반 게임 점수 검증과 리플레이 보관
+- (A) **추천:** 일반 게임 점수는 지금처럼 클라이언트를 신뢰하고, 서버 재현은 출시 조건에서 뺀다. 지금 정할 것: 리플레이를 남긴다면 범위는 **판 전체(fresh 시작 → `endTick`)**, 보관 주기는 **랭킹 시즌 + 30일**, 엔진·밸런스 버전(코드 태그와 `balanceHash`)도 같은 기간 보관.
+- (B) 서버 입력 리플레이 검증. 결정적 수학과 버전 보관이 먼저 필요하다.
+- 실제 점수 서명·제출 계약은 랭킹 PR #6과 함께 정한다(Q1).
 
-#### D4. 규칙 변경 배포 시점
-- (A) **추천:** 골든을 재기록하는 PR(S4, S7, S8)은 이벤트가 진행 중이지 않을 때만 배포한다. 체크포인트의 `engineVersion`이 현재와 다르면 그대로 이어서 진행하고 로그만 남긴다.
-- (B) 서버가 옛 엔진 버전을 함께 보관하고 판마다 버전을 고정한다. 정확하지만 운영 부담이 크다.
+#### D4. 규칙 변경 배포 절차
+- (A) **추천:** 골든을 재기록하는 PR(S4a/b/c, S7·S8 이벤트 켜기)은 다음을 모두 만족할 때만 배포한다.
+  1. Django `EventRun`에 `ACTIVE` 판이 0개(입장 마감 뒤에도 재접속할 수 있으므로 “이벤트 시간 밖”만으로는 부족).
+  2. 이벤트 서버 결과 저장 큐에 대기·재시도 중인 결과가 0개.
+  3. `event:run:*` 체크포인트 키가 0개(스캔 스크립트).
+  4. 롤백 대상이 현재 롤백 하한 이상.
+  - 만족할 수 없으면 마이그레이션 + 호환 표 등록으로 대신한다(이 경우 이어서 진행).
+- (B) 서버가 옛 엔진 버전을 함께 보관하고 판마다 버전을 고정. 정확하지만 운영 부담이 크다.
 
 #### D5. 밸런스 파일 형식
-- (A) **추천:** JS 모듈(`src/core/balance.js`, `Object.freeze`). Node와 Vite 모두 import 속성 없이 읽을 수 있고, 주석을 달 수 있으며, Dockerfile 변경이 필요 없다.
-- (B) JSON. 비개발자가 편집하기 쉽고 외부 도구와 연동하기 좋다. 대신 Node에서 `import … with { type: "json" }`가 필요하고 주석을 달 수 없다.
+- (A) **추천:** JS 모듈(`src/core/balance.js`). 깊은 freeze, import 없음, 동기식 해시. Dockerfile 변경 불필요.
+- (B) JSON. 편집은 쉽지만 Node에서 import 속성이 필요하고 주석을 달 수 없다.
 
-#### D6. 일반 게임 체감 변화 허용 범위
-- 고정 논리 화면 기반 스폰(화면이 넓은 사용자가 지금보다 적을 가까이에서 보게 될 수 있음)과 반경 판정을 허용할지 정해야 한다.
-- **추천:** 허용한다. 논리 화면 크기는 현재 기본 해상도 기준값으로 시작하고, S6 플래그 단계의 플레이 테스트 결과로 조정한다. S9 전환에는 오너의 플레이 승인을 조건으로 둔다.
+#### D6. 논리 화면과 체감 변화 허용 범위
+- **추천:** 논리 화면 960×540(`src/main.js`의 기본 크기)으로 시작. **적 스폰, 보스 스폰, 보스 패턴 발동의 가시 영역**을 모두 이 값으로 정한다. 실제 화면이 더 넓은 사용자는 화면 안쪽에서 적이 나타나는 것을 보게 될 수 있다.
+- 확인 항목: 좁은 화면·넓은 화면에서 화면 경계, 반경 판정, 다중 틱 이동(저프레임), 터치 입력의 체감. S9 전환은 오너 플레이 승인이 조건.
+
+#### D7. 정책 담당 배정 (추가)
+| 정책 | 담당 단계 | 승인자 |
+|---|---|---|
+| 입력 샘플링·프레임당 최대 틱·시간 상한 | S6a | 오너 |
+| 원격 전송 한도·거리순 절단·이벤트 전송 계약 | S5 | 오너 |
+| 판 도중·재접속 시 허용되는 엔진·밸런스 변경 범위(호환 표) | S3a에서 표 도입, 이후 각 규칙 변경 PR | 오너 |
+| 선택 시간 제한 값 | S4c | 오너 |
 
 ---
 
 ## 7. 열린 질문
 
-랭킹 식별자 설계 문서(백엔드)와 겹치는 부분이다. 결정은 각 문서에서 따로 하고, 여기서는 질문만 적는다.
+랭킹 식별자 설계 문서(PR #6, 수정 중)와 겹치는 부분이다. 결정은 각 문서에서 하고 여기서는 질문만 적는다.
 
-- **Q1. 점수 제출 형식:** 일반 게임 결과에 `seed`, `engine_version`, `balance_hash`, 입력 기록(또는 그 해시)을 포함할 것인가? 포함한다면 필수인가 선택인가? → D3과 연결.
+- **Q1. 점수 제출 형식:** 일반 게임 결과에 `seed`, `engine_version`, `balance_hash`, 리플레이(또는 그 해시)를 포함할 것인가? 필수인가 선택인가? → D3과 연결.
 - **Q2. 시드 발급 주체:** 일반 게임의 시드를 서버가 판 시작 시 발급할 것인가(랭킹 판 식별자와 묶임), 브라우저가 만들 것인가?
-- **Q3. 판 식별자:** 지금 플레이 로그는 `run_id`(`getNextRunId`)를, 이벤트는 서버 `run_id`(UUID)를 쓴다. 랭킹 식별자와 이 두 값의 관계를 어떻게 둘 것인가? 코어는 식별자를 알 필요가 없도록 설계했다(드라이버/API 계층에서 붙임).
+- **Q3. 판 식별자:** 플레이 로그 `run_id`(`getNextRunId`)와 이벤트 서버 `run_id`(UUID)를 랭킹 식별자와 어떻게 연결할 것인가? 코어는 식별자를 모르도록 설계했다(드라이버/API 계층에서 붙임).
 - **Q4. 엔진·밸런스 버전이 다른 기록의 랭킹 처리:** 같은 보드에 섞을 것인가, 시즌을 나눌 것인가?
-- **Q5. 이벤트 결과 페이로드:** 현재 `{ run_id, score, play_seconds, is_clear, state, pause_used }`에 `engine_version`·`balance_hash`를 추가하면 Django 쪽 스키마 변경이 필요하다. 추가 시점(S3 또는 S9)은?
+- **Q5. 이벤트 결과 메타데이터:** `engine_version`·`balance_hash`·`end_reason`을 결과에 남기려면, 현행 Django finalize는 정해진 필드(`score`, `play_seconds`, `is_clear`, `pause_used`, `state` 해시)만 저장하므로 별도 계약과 스키마 변경이 필요하다. 추가 시점은? 그전까지 S3a 어댑터와 S5는 현행 결과의 `state` 형식과 종료 응답을 그대로 유지한다.
+
+---
+
+## 부록 A. 리뷰 반영 내역 (r2)
+
+| # | 지적 | 반영 |
+|---|---|---|
+| 1 | S4b 선택 정지가 UI 없이 진행을 막음 | 반영. 현재 이벤트 선택 UI 부재 버그를 1.2에 기록. 선택 프로토콜·건너뛰기·자동 선택 순서·틱 기반 제한·재시작 복원을 S4c로 분리, 클라이언트 먼저 배포 |
+| 2 | 리플레이가 서버 외부 종료·동일 틱 명령을 표현 못 함 | 반영. 2.4 리플레이 계약(적용 마스크, before-step + seq, `endTick`/`endReason`, 재시작 시 기록·체크포인트 동시 저장), `finishExternally` |
+| 3 | v1/v2 원시 해시로 S3 동일성 확인은 모순, 틱 순서 불일치 | 반영. 버전 고정 `canonicalV1` 비교 표현, 원시 형식은 별도 계약 테스트, S3은 현행 틱 순서 유지, 픽스처 유효성·고정 초기 체크포인트 |
+| 4 | 체크포인트 읽기·쓰기·롤백 계약 | 반영. 4.4 표(S3a v1 쓰기/S3b v2 쓰기, 롤백 하한), 원래 `elapsed` 보존, 새 필드 기본값 또는 배수, 호환 표, v1 제거 조건(마지막 v1 쓰기 + 키 스캔), Redis 통합 테스트 |
+| 5 | 비교표·S4 목록 누락 | 반영. 슈터 탄-적, 96px 분리, 셀 비목표 명중, 파편 좌표·임계, 무적 보존을 표와 S4a/S4b에 추가, 다중 겹침 판정 순서 |
+| 6 | 렌더·드라이버 인터페이스 누락 | 반영. 로컬 전체 뷰 / 원격 한도·거리순 절단, 이벤트 `(tick, seq)`·재연결·다중 틱 드레인, `RemoteSimDriver` 책임(S5), HUD·로그 어댑터(S6b), 지수 추종 유지 |
+| 7 | 레거시 공존·보스/뱃지 경계 | 반영. 3장 레거시 공존 원칙(S10까지 레거시 유지), 보스 가시 영역을 D6에, 뽑기·건너뛰기·장착 명령, 연출 난수 분리, 모드별 테스트 |
+| 8 | 프레임 정책·결정성 범위 | 반영. 2.2 결정성 계약(동일 런타임), 2.5 프레임 정책(상한 시 누산 폐기, 정지·탭 복귀 초기화), 전이 의존 순수성 검사, `randomFrom` 기본값 분리 |
+| 9 | 격자·충돌 기준 | 반영. 2단계 이동, 격자 셀 크기/조회 범위, tie-break, 넉백 3틱, 선분 판정 순서(플레이어 틱 시작 위치 고정) |
+| 10 | 난수 정밀도 설명·S0 범위 | 반영. 정확 범위(덧셈 직전 ≤ 2^53 − inc)와 첫 차이 값, 배회 난수 1회/틱(약 20분), 경계·첫 차이·장기 복원 테스트, 운영 결정 명시 |
+| 11 | 용어·수치 | 반영. overlap 10쌍, 12/14/20px는 픽셀 적 바디, 월드 경계 차이, 파칭코 별도 흐름, “주요 공유 진입점” |
+| 단계 검토 | S3·S4b·S6 분할, S9/S10 완료 조건 | 반영. S3a/S3b, S4b/S4c, S6a/S6b. S9에 랭킹·로그 계약과 600마리 성능, S10에 체크포인트·활성 판 정리 |
+| D1~D6, 추가 결정 | | 반영. D1 정지 정책 표와 우선순위(“일시정지 1회” 오류 수정), D3 보관 범위·주기, D4 배포 절차, D5 의존·해시, D6 960×540과 보스 가시 영역, D7 담당 배정 |
+
+**부분 반영·이견:**
+- **선택 제한 시간의 기준(리뷰: 실제 시간 기준 제한):** 실제 시각이 아니라 **시뮬레이션 틱**(`choiceWaitTicks`)으로 정했다. 실제 시각 기준이면 리플레이로 재현할 수 없고 서버 재시작 때 남은 시간을 따로 저장해야 한다. 틱 기준이면 체크포인트만으로 복원되고, 수동 정지 중에는 멈춘다. 이벤트 마감 자체가 실제 시각 60분이라 정지로 얻는 이득이 없으므로 수동 정지로 우회하는 것은 문제가 되지 않는다고 판단했다(D1).
+- **수동 정지 제한:** 리뷰는 세 정지 종류의 마감을 정하라고 했다. 수동 정지는 위 이유로 무제한을 유지하는 것을 추천안으로 두고, 결정은 오너에게 남긴다.
+- **2단계 이동 채택:** 리뷰는 “2단계 이동 또는 이동 후 격자 갱신” 중 선택을 요구했다. 일반 게임(동시 갱신)과 같은 결과를 내는 2단계 이동을 골랐다. 이벤트의 순차 갱신 동작은 S4a에서 바뀐다(골든 재기록).
