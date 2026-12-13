@@ -1,6 +1,6 @@
 # 랭킹 사용자 식별자 전환과 기록 검증 설계
 
-상태: 초안 2차 (설계만, 코드 변경 없음. 1차 교차 리뷰 반영)
+상태: 초안 3차 (설계만, 코드 변경 없음. 1·2차 교차 리뷰 반영)
 대상: 일반 게임 랭킹(`backend/scores`), 플레이 로그(`backend/playlogs`), 이벤트 랭킹(`backend/events`, `event-server`)
 관련 문서: `docs/playlogs.md`, `docs/event_operations.md`, `docs/design/common_engine.md`(다른 작업에서 작성 예정)
 
@@ -9,12 +9,12 @@
 - 지금 일반 랭킹은 **닉네임 문자열이 곧 사용자**다. 누구나 아무 닉네임으로 아무 점수나 `POST /api/scores/`에 보낼 수 있고, 서버는 그 값을 형식 변환만 하고 저장한다.
 - 이벤트 랭킹은 이미 **Django `User`(Google 계정에 1:1로 연결)가 사용자**이고, 점수는 **event-server가 입력만 받아 직접 계산**한다.
 - 추천안:
-  1. 일반 랭킹에 **서버가 발급하는 익명 플레이어(`Player`)** 를 도입한다. 자격 증명은 서명 토큰이 아니라 **DB에서 해시를 대조하는 불투명(opaque) 비밀값**이며, 기기별로 따로 발급·폐기한다. 브라우저에는 `Secure; HttpOnly` 쿠키로 둔다(이벤트 API와 같은 쿠키 + CSRF 방식).
+  1. 일반 랭킹에 **서버가 발급하는 익명 플레이어(`Player`)** 를 도입한다. 자격 증명은 서명 토큰이 아니라 **DB에서 해시를 대조하는 불투명(opaque) 비밀값**이며, 기기별로 따로 발급·폐기한다. 브라우저에는 `Secure; HttpOnly` 쿠키로 두고, CSRF 토큰은 API가 JSON으로 건네준다(프론트와 API의 출처가 달라 쿠키에서 읽을 수 없음, 2.4).
   2. 닉네임은 `Player.display_name`(표시용)으로만 쓰고, 항상 **고정 공개 태그**(`#7Q3K`)와 함께 보여 준다.
   3. 1단계 검증은 **소유·중복·형식·이상치 확인**이다. 서버 발급 run을 한 트랜잭션에서 한 번만 소비하고, 시간·점수 상한·플레이 로그 정합성을 검사한다. 이것은 "실제로 플레이했다"는 증명이 아니다. 실제 플레이 검증(입력 재생)은 공통 엔진 설계에 달려 있어 열린 질문으로 남긴다.
   4. 기존 닉네임 기록은 닉네임별 "레거시 플레이어"로 옮기되 **누구에게도 자동으로 넘겨주지 않는다**. 레거시 기록은 출처를 구분해 표시한다.
   5. 쓰기가 재개된 뒤의 운영 롤백은 **코드·플래그 전환**으로 한다. 물리적 역마이그레이션은 신규 쓰기 전에만 허용한다.
-  6. Google 연결은 정상 랭킹 전환의 선행 조건이 아닌 후속 선택 기능이고, 권한 계약(6.3)을 먼저 확정한다.
+  6. Google 연결은 기본 전환(PR 1~8) 범위 밖의 선택 기능이며, PR 10a 착수 전에 확정할 열린 결정(6.3)으로 분리했다.
 
 ---
 
@@ -41,7 +41,7 @@
 
 | 모델 | 필드 | 용도 |
 |---|---|---|
-| `Score` | `nickname`(32), `score`(정수), `created_at`, `last_played_at` | 닉네임당 전체 최고점 1행이 **의도**지만 **DB 유니크 제약은 없다**. 코드에서 `filter(...).first()`로만 처리하므로 동시 요청이나 과거 데이터로 같은 닉네임 행이 여러 개 있을 수 있다. `ScoreAttempt`(0003)보다 먼저 생긴 테이블이라 시도 기록이 없는 오래된 최고점도 들어 있다 |
+| `Score` | `nickname`(32), `score`(정수), `created_at`, `last_played_at` | 닉네임당 전체 최고점 1행이 **의도**지만 **DB 유니크 제약은 없다**. 코드에서 `filter(...).first()`로만 처리하므로 동시 요청이나 과거 데이터로 같은 닉네임 행이 여러 개 있을 수 있다. `ScoreAttempt`(0003)보다 먼저 생긴 테이블이다. 0003이 당시 `Score` 행마다 시도 1개를 시드했으므로(`seed_score_attempts`) 시도가 없는 최고점이 지금 있는지는 운영 데이터에서 확인해야 한다 |
 | `ScoreAttempt` | `nickname`(32, index), `score`(정수, index), `play_seconds`(nullable), `played_at` | 매 판 1행. 기간 랭킹의 원천 |
 
 `score_list` 뷰(`backend/scores/views.py`):
@@ -120,7 +120,7 @@
 
 - 식별 단위는 `Player`다. 랭킹 집계·중복 제거·최고점은 모두 `player_id`로 한다.
 - 닉네임은 표시 전용이고 유일성을 강제하지 않는다. 대신 모든 랭킹 행에 **항상** 고정 공개 태그를 붙인다(`민트슬라임 #7Q3K`). 같은 이름이 같은 페이지에 있을 때만 붙이면 다른 기간·페이지에서 구분이 사라지므로 조건부 표시는 쓰지 않는다.
-- 표시 이름 규칙(PR 2에서 구현): NFKC 정규화 → 제어 문자(Cc/Cf, 양방향 제어 문자 포함) 제거 → 연속 공백 1칸으로 축약 → 양끝 공백 제거 → 기존 길이 규칙(한글 포함 2~20, 그 외 2~32). 정규화 결과 길이로 검사한다. 시각적으로 비슷한 문자(confusables)는 정규화로 막을 수 없으므로 태그 상시 표시와 신고·관리자 조치로 대응한다. 빈 이름으로 발급하면 기본 표시 이름은 `Player #<tag>` 형태로 만든다(전역 번호 없음, `PlayerN` 경쟁 조건 제거).
+- 표시 이름 규칙(PR 2에서 구현): NFKC 정규화 → 제어 문자(Cc/Cf, 양방향 제어 문자 포함) 제거 → 연속 공백 1칸으로 축약 → 양끝 공백 제거 → 기존 길이 규칙(한글 포함 2~20, 그 외 2~32). 정규화 결과 길이로 검사한다. 시각적으로 비슷한 문자(confusables)는 정규화로 막을 수 없으므로 태그 상시 표시와 신고·관리자 조치로 대응한다. 빈 이름으로 발급하면 기본 표시 이름은 `Player`이고 화면에는 태그가 붙어 `Player #7Q3K`로 보인다(전역 번호 없음, `PlayerN` 경쟁 조건 제거).
 
 ### 2.3 데이터 모델 (제안)
 
@@ -130,12 +130,13 @@
 Player
   id                UUID PK
   public_tag        char(4~6), unique, 발급 후 변경 불가 (충돌 시 재생성 재시도, 최대 N회)
-  display_name      char(32)
-  display_name_norm char(64), index   # casefold 결과는 길어질 수 있어 여유를 둠
-  user              FK(User, null)    # Google 연결 시. 계정당 1개는 부분 유니크 제약으로 보장(6.3)
-  is_legacy         bool              # 마이그레이션으로 만든 레거시 플레이어
-  legacy_nickname   char(32, null)
-  legacy_batch      char(32, null)    # 레거시를 만든 마이그레이션 식별자(역함수 범위 한정용)
+  display_name      char(32)          # 기본값 "Player". 태그는 따로 표시하므로 이름에 넣지 않음
+  display_name_norm text, index       # NFKC+casefold 결과. 32자 이름이 casefold 후 96자까지 늘어날 수 있어 길이 제한 없는 text
+  user              FK(User, null)    # Google 연결 시 (PR 10a, 6.3)
+  is_legacy         bool
+  legacy_nickname   char(32, null)    # 부분 유니크: UniqueConstraint(fields=["legacy_nickname"], condition=Q(is_legacy=True))
+  legacy_batch      char(32, null)    # 레거시를 만든 백필 식별자
+  legacy_modified   bool default False # 관리자 수정·이전·ban 등 백필 이후 사람이 바꾼 레거시 Player 표시(역함수 제외용)
   is_banned         bool
   created_at, last_seen_at
 
@@ -144,7 +145,7 @@ PlayerCredential                      # 기기(브라우저)별 자격 증명
   player            FK(Player)
   secret_hash       char(64), unique  # SHA-256(고엔트로피 비밀값). 원문은 저장하지 않음
   created_at, last_used_at
-  expires_at                          # 미사용 만료(예: 마지막 사용 후 180일)
+  expires_at                          # 슬라이딩 만료: 마지막 사용 후 180일
   revoked_at        null
   revoke_reason     char(32) blank
 
@@ -159,58 +160,86 @@ ScoreRun                              # 서버가 게임 시작 시 발급하는
   expires_at        datetime
   status            issued | accepted | flagged | rejected
   decided_at        datetime null
-  reason_code       char(32) blank    # flagged/rejected 사유 코드
+  reason_code       char(32) blank    # flagged/rejected 사유 코드 (3.2 표)
+  evidence          JSON blank        # 판정에 쓴 계산값·임계값. 180일 뒤 비움(D13)
   request_digest    char(64) blank    # 제출 본문 정규화 해시(멱등 재요청 판별)
+  receipt_status    smallint null     # 최초 결정 응답의 HTTP 상태
+  receipt_body      JSON null         # 최초 결정 응답 본문(created/updated/kept 포함)
   client_version    char(32)
   seed              char(64) blank    # 재생 검증 단계용(7장)
 
-ScoreAttempt (기존 테이블에 칼럼 추가)
+ScoreAttempt (기존 테이블에 칼럼 추가, 모두 null 허용)
   player            FK(Player, null)
   run               OneToOne(ScoreRun, null)   # DB에서 run당 시도 1개 보장
-  source            legacy | run               # legacy = 기존 데이터 또는 무인증 호환 경로
-  status            accepted | flagged | rejected(저장하지 않음, 아래 참고)
+  status            char null: accepted | flagged   # null = 레거시(구 코드 또는 호환 경로)
   nickname          (기존) 제출 당시 표시 이름 스냅샷
 
 Score (기존 테이블에 칼럼 추가)
   player            FK(Player, null)
   # 부분 유니크: UniqueConstraint(fields=["player"], condition=Q(player__isnull=False))
+
+PlayLog (기존 테이블에 칼럼 추가)
+  player            FK(Player, null)
+  score_run         OneToOne(ScoreRun, null)   # DB 칼럼 score_run_id. 기존 문자열 run_id와 이름이 겹치지 않게 함
 ```
 
-- 판정 상태의 원천은 `ScoreRun.status`다. `ScoreAttempt.status`는 랭킹 쿼리를 단순하게 하려고 같은 트랜잭션에서 함께 쓰는 사본이며, 관리자 승인/거부도 둘을 한 트랜잭션에서 바꾼다.
-- `rejected`(형식 오류·권한·만료·중복)는 `ScoreAttempt`를 만들지 않고 `ScoreRun.status/reason_code`만 남긴다. run이 없는 형식 오류는 400만 돌려주고 저장하지 않는다.
-- `PlayLog`에 `player`(FK, null)와 `run`(OneToOne `ScoreRun`, null)을 추가한다(3.4).
+**레거시 판별 규칙.** Django 4.2에는 DB 기본값(`db_default`)이 없어, 마이그레이션 직후 잠시 도는 구 프로세스가 넣는 행은 새 칼럼이 모두 NULL이다. 그래서 별도 `source` 칼럼을 두지 않고 **`run IS NULL`을 레거시의 정의**로 쓴다. 새 경로는 반드시 `run`을 채우므로 이 정의는 구 프로세스·호환 경로·기존 데이터를 모두 덮는다.
+
+- 레거시 행: `run IS NULL`. `status`는 NULL이거나(구 프로세스) 호환 경로가 쓴 `accepted`. 둘 다 "공개" 취급.
+- 새 경로 행: `run IS NOT NULL`. `status`는 `accepted`/`flagged`.
+- 백필 대상: `run IS NULL AND player IS NULL`.
+
+**상태 원천.** 판정 상태의 원천은 `ScoreRun.status`다. `ScoreAttempt.status`는 같은 트랜잭션에서 함께 쓰는 사본이다. `rejected`는 `ScoreAttempt`를 만들지 않는다(3.2 표).
+
+**PlayLog 키 격리.** 기존 `anonymous_id`·`run_id`는 NOT NULL이고 `(anonymous_id, run_id)` 복합 유니크가 있다.
+
+- 새 경로 로그는 `anonymous_id = "player:<player_id>"`, `run_id = "srun:<score_run_id>"`로 채운다. run마다 값이 달라 복합 유니크와 충돌하지 않는다.
+- 구 `POST /api/playlogs/`는 `player:`·`srun:` 접두어로 시작하는 값을 400으로 거부하고, 조회·갱신을 `score_run__isnull=True`인 행으로 한정한다(`PlayLog.objects.filter(score_run__isnull=True).update_or_create(...)`). 그래서 구 API가 같은 문자열 키로 새 경로 행을 바꿀 수 없다.
 
 ### 2.4 자격 증명 전달과 수명
 
-D3의 추천은 **쿠키**다.
+D3의 추천은 **쿠키 + 명시적 CSRF 토큰 전달**이다.
 
-- 발급: `POST /api/players/` → 서버가 `secret = token_urlsafe(32)`를 만들고 `secret_hash`만 저장. 응답은 `Set-Cookie: als_player=<credential_id>.<secret>; Secure; HttpOnly; SameSite=Lax; Path=/api/; Max-Age=...`와 본문 `{player_id, public_tag, display_name}`. 원문 비밀값은 본문에 넣지 않는다.
-- 근거: 이벤트 API가 이미 `credentials: "include"` + `X-CSRFToken`(`csrftoken` 쿠키)로 같은 사이트 쿠키를 쓰고 있다(`src/api/eventApi.js`). 같은 방식을 일반 API에 적용하면 같은 출처 스크립트(XSS)가 비밀값 원문을 읽을 수 없다.
-- 필요한 설정: 일반 점수 API 호출에 `credentials: "include"`와 CSRF 헤더 추가, `CORS_ALLOWED_ORIGINS`/`CSRF_TRUSTED_ORIGINS`에 운영 출처만 허용, 응답에 `Cache-Control: no-store`. 상태 변경 요청은 CSRF 검사를 반드시 거친다.
-- 제약: Vercel 프리뷰(`*.vercel.app`)처럼 API와 다른 사이트에서 열린 페이지는 `SameSite=Lax` 쿠키를 보내지 못한다. 프리뷰에서는 랭킹 제출을 끄거나 스테이징 API·도메인을 따로 둔다(오너 확인 필요, D3).
-- 헤더 방식을 택할 경우(대안): `Authorization: Player <credential_id>.<secret>`, localStorage 보관. 이때는 XSS로 원문이 유출될 수 있음을 받아들이고, 아래 수명·폐기 규칙을 같게 적용하며 서버 로그·에러 리포트에서 헤더를 마스킹한다.
-- 공통 규칙:
-  - 해시 비교는 `hmac.compare_digest`로 한다. TLS 전용. 쿠키는 `Secure`로 내리고, 운영에서 `DJANGO_SECURE_SSL_REDIRECT=1`(현재 환경 변수로 선택, 기본 꺼짐)과 HSTS 설정 여부를 확인한다.
-  - 미사용 만료(`expires_at`)와 관리자 강제 폐기(`revoked_at`), 기기별 폐기. 회전은 1차에서 하지 않는다(필요하면 사용 시 `last_used_at`만 갱신).
-  - DRF 인증 클래스 `PlayerCredentialAuthentication`은 `authenticate_header()`를 구현해 자격 증명 오류를 **401**로 돌려준다. 점수 관련 뷰에만 적용하고, 기존 이벤트/계정 뷰의 인증 순서는 바꾸지 않는다.
-  - 오류 본문 계약: 401 `{"code": "credential_invalid" | "credential_missing" | "credential_expired"}`, 403 `{"code": "player_banned"}`, 429 `{"code": "throttled"}` + `Retry-After`.
-- 클라이언트 재발급 규칙:
-  - 401 `credential_missing`/`credential_expired`/`credential_invalid`일 때만 새 Player를 한 번 발급한다. 403·429·5xx·네트워크 오류에서는 **재발급하지 않는다**(재발급하면 기록이 갈라지고 ban 회피가 된다).
-  - 여러 탭이 동시에 처음 열려도 Player가 하나만 생기도록 발급 요청을 탭 간 단일화한다(`navigator.locks`가 있으면 사용, 없으면 발급 직후 서버 쿠키를 다시 읽어 승자를 따름). 쿠키 방식에서는 서버가 이미 유효한 쿠키가 붙은 발급 요청에 기존 Player를 돌려주는 것으로 대부분 해결된다.
-  - 진행 중 run이 있는 상태에서 401이 나면 그 run은 제출하지 않고 "기록 저장 불가"를 표시한다. 새 Player로 옛 run을 제출하지 않는다(run 소유권은 바뀌지 않는다).
+**호스트 구도.** 프론트는 `https://a-lonely-green-slime.com`, API는 `https://api.a-lonely-green-slime.com`이다(`index.html`의 `GAME_API_BASE_URL`). 같은 사이트(same-site)라 `SameSite=Lax` 쿠키는 전송되지만 **출처(origin)가 달라** API가 내린 host-only `csrftoken` 쿠키를 프론트의 `document.cookie`로 읽을 수 없다. 공유 `CSRF_COOKIE_DOMAIN` 설정도 없다. 따라서 이벤트 API의 "쿠키에서 CSRF 토큰 읽기" 방식(`src/api/eventApi.js`)을 그대로 따라 할 수 없다. (이벤트 쪽이 운영에서 어떻게 동작하는지는 이 문서 범위 밖이며 별도 확인 대상이다.)
+
+**CSRF 초기화.**
+
+1. 프론트는 최초 상태 변경 요청 전에 `GET /api/players/csrf/`(`credentials: "include"`)를 호출한다. 서버는 `ensure_csrf_cookie`로 API 호스트에 `csrftoken` 쿠키를 내리고, 본문 `{"csrf_token": get_token(request)}`(Django 마스킹 토큰)를 돌려준다. CORS는 `CORS_ALLOWED_ORIGINS`의 운영 프론트 출처만 허용(`CORS_ALLOW_CREDENTIALS=True`는 이미 설정됨).
+2. 프론트는 토큰을 메모리에만 들고 모든 비안전 요청에 `X-CSRFToken` 헤더로 보낸다. 403 `csrf_failed`를 받으면 토큰을 한 번 다시 받아 재시도한다.
+3. 서버 검사 지점: 커스텀 인증 클래스는 CSRF를 자동 적용하지 않으므로, `players`·`scores`의 **모든 비안전 메서드 뷰**(첫 `POST /api/players/` 포함, 자격 증명이 없어도)에 `csrf_protect`를 명시한다. Django는 HTTPS에서 `Origin`을 `CSRF_TRUSTED_ORIGINS`와 대조하고, 헤더 토큰을 API 호스트의 `csrftoken` 쿠키와 대조한다.
+4. 대안: API를 프론트와 같은 출처(예: Vercel rewrite로 `/api/*` 프록시)에 두면 쿠키에서 토큰을 읽을 수 있다. 인프라 변경이라 1차 추천은 위 토큰 엔드포인트.
+5. 검증(PR 2 완료 조건): 운영과 같은 두 호스트 구도의 스테이징에서 새 브라우저 첫 발급, `PATCH /api/players/me/`, 허용되지 않은 `Origin`의 POST 거부, CSRF 헤더 없는 POST 거부.
+
+**자격 증명 쿠키.**
+
+- 발급: `POST /api/players/` → `secret = token_urlsafe(32)`, `secret_hash`만 저장. `Set-Cookie: als_player=<credential_id>.<secret>; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=15552000`(180일). 본문 `{player_id, public_tag, display_name}`. 원문은 본문에 넣지 않는다.
+- 만료 정합: 서버 `expires_at`은 사용 시 "마지막 사용 + 180일"로 연장한다(하루 1회까지만 DB 갱신). 연장할 때 같은 값으로 `Set-Cookie`를 다시 내려 쿠키 `Max-Age`와 서버 만료를 맞춘다.
+- 해시 비교는 `hmac.compare_digest`. 응답에 `Cache-Control: no-store`. 쿠키는 `Secure`이고, 운영의 `DJANGO_SECURE_SSL_REDIRECT=1`(현재 환경 변수, 기본 꺼짐)·HSTS 설정을 확인한다.
+- 관리자 강제 폐기(`revoked_at`), 기기별 폐기(`DELETE /api/players/me/credential`). 회전은 1차에서 하지 않는다.
+- DRF 인증 클래스 `PlayerCredentialAuthentication`은 `authenticate_header()`를 구현해 자격 증명 오류를 **401**로 돌려준다. `players`·`scores` 뷰에만 적용하고 이벤트/계정 뷰의 인증 순서는 바꾸지 않는다.
+- 오류 본문: 401 `{"code": "credential_invalid" | "credential_missing" | "credential_expired"}`, 403 `{"code": "player_banned" | "csrf_failed"}`, 429 `{"code": "throttled"}` + `Retry-After`.
+- Vercel 프리뷰(`*.vercel.app`)는 다른 사이트라 쿠키가 가지 않는다. 프리뷰에서는 랭킹 제출을 끈다(D3).
+- 헤더 방식(대안, 추천하지 않음): `Authorization: Player <credential_id>.<secret>` + localStorage. XSS 유출을 감수해야 하고 로그 마스킹이 필요하다.
+
+**클라이언트 발급·재발급 규칙.**
+
+- HttpOnly 쿠키는 스크립트가 읽을 수 없으므로, 앱 시작 시 `GET /api/players/me/`로 상태를 확인한다. 200이면 기존 Player, 401 `credential_missing`/`credential_expired`/`credential_invalid`면 발급한다.
+- 403·429·5xx·네트워크 오류에서는 **재발급하지 않는다**(기록 분기·ban 회피 방지).
+- 탭 동시 초기화: `navigator.locks.request("als-player-init", ...)` 안에서 `me` 확인 → 필요 시 발급을 한다. 락을 얻은 뒤 다시 `me`를 확인하므로 먼저 끝난 탭의 쿠키를 따른다. `navigator.locks`가 없는 브라우저에서 두 탭이 동시에 발급하면 Player가 2개 생길 수 있고, 마지막 `Set-Cookie`가 이긴다. 진 쪽 Player는 run이 없으므로 **허용하고 정리한다**: run·이름 변경이 없는 Player를 생성 30일 뒤 지우는 관리 명령(PR 2).
+- 진행 중 run에서 401이 나면 그 run은 제출하지 않고 "기록 저장 불가"를 표시한다. 새 Player로 옛 run을 제출하지 않는다.
 
 ### 2.5 다계정과 남용 제한
 
-- 자격 증명은 남의 Player에 쓰는 것을 막을 뿐 다계정은 막지 못한다. IP 제한도 사람당 1개를 보장하지 못하고, 학교·회사 같은 공유 IP(NAT)에서는 정상 사용자를 막을 수 있다. 그래서 낮은 수준의 속도 제한만 두고, 랭킹 품질은 ban·flag 검토로 관리한다.
-- 역할별 제한(예시, 설정값): Player 발급 IP당 시간당 20, run 발급 Player당 분당 6, 점수 제출 Player당 분당 6, 로그 제출은 점수 제출과 합쳐지므로(3.4) 별도 없음.
-- DRF 스로틀은 동시 요청에서 근사치이고, 여러 gunicorn 워커가 같은 카운터를 보려면 **공유 캐시**(이미 있는 Redis `EVENT_REDIS_URL` 재사용 또는 별도 DB)가 필요하다. Railway 프록시 뒤에서 실제 클라이언트 IP를 얻도록 `NUM_PROXIES`를 맞춘다.
-- IP 기반 카운터는 캐시 TTL로만 보관하고 DB에 IP를 저장하지 않는다(D13).
+- 자격 증명은 **남의 Player 이름으로 기록하는 것(Player 귀속 사칭)** 을 막는다. **같은 표시 이름을 쓰는 것(표시명 위장)** 은 막지 않으며, 상시 태그·변경 이력·신고로 대응한다.
+- 다계정은 막지 못한다. IP 제한은 사람당 1개를 보장하지 못하고 공유 IP(NAT)에서 정상 사용자를 막을 수 있으므로 낮은 수준의 속도 제한만 두고, 랭킹 품질은 ban·flag 검토로 관리한다.
+- 역할별 제한(설정값 예시): Player 발급 IP당 시간당 20, run 발급 Player당 분당 6, 점수 제출 Player당 분당 6.
+- DRF 스로틀은 근사치이고 여러 gunicorn 워커가 같은 카운터를 보려면 **공유 캐시**(Redis `EVENT_REDIS_URL` 재사용)가 필요하다. Railway 프록시 뒤 실제 IP를 위해 `NUM_PROXIES`를 맞춘다.
+- IP 카운터는 스로틀 창 길이의 캐시 TTL로만 보관하고 DB에 IP를 저장하지 않는다(D13).
+- 기본 표시 이름은 `Player`이고 화면에는 `Player #7Q3K`처럼 태그가 한 번만 붙는다.
 
-### 2.6 Google 연결 (후속, 6.3의 계약 확정 후)
+### 2.6 Google 연결
 
-- 기본 동작: 연결은 "이 Player를 이 계정의 대표 Player로 지정"이다. **기록 병합은 하지 않는다**(D4).
-- 이미 대표 Player가 있는 계정으로 다른 기기의 Player를 연결하려 하면, 그 기기에 계정의 대표 Player 자격 증명을 **새로 발급**한다(기존 기기들의 자격 증명은 그대로 유지). 그 기기의 원래 익명 Player는 연결하지 않고 남긴다.
-- 상세 계약은 6.3.
+선택 기능이며 **기본 랭킹 전환(PR 1~8)의 범위가 아니다.** 계약이 계정 모델(`GoogleAccount.event_nickname` NOT NULL)과 OAuth 가입 흐름 변경을 요구하므로, PR 10a 착수 전에 6.3의 열린 결정을 확정한다.
 
 ---
 
@@ -232,81 +261,99 @@ D3의 추천은 **쿠키**다.
 
 ### 3.2 제출 트랜잭션 계약
 
-`POST /api/scores/runs/` (자격 증명 필요) → `ScoreRun(status=issued, expires_at=issued_at+6h)` 생성, `{run_id, expires_at}` 반환.
+`POST /api/scores/runs/` (자격 증명 + CSRF) → `ScoreRun(status=issued, expires_at=issued_at+6h)` 생성, `{run_id, expires_at}` 반환.
 
-`POST /api/scores/` 새 경로 본문:
+`POST /api/scores/` 새 경로 본문(PR 4부터 `playlog` 포함, PR 3a에서는 `playlog`가 없어도 되고 와도 무시):
 
 ```json
 {
   "run_id": "uuid",
-  "score": 1234, "base_score": 823, "is_clear": true,
+  "score": 1235, "base_score": 823, "is_clear": true,
   "play_seconds": 912.34, "client_version": "2026.12.1",
-  "playlog": { "kills_total": 0, "contact_hits": 0, "...": "...", "snapshots": [] }
+  "playlog": {
+    "kills_total": 0, "contact_hits": 0, "projectile_hits": 0,
+    "shooter_contact_hits": 0, "shooter_projectile_hits": 0,
+    "started_at": "...", "snapshots": []
+  }
 }
 ```
 
-처리(전부 하나의 `transaction.atomic()` 안):
+`request_digest`는 위 본문을 키 정렬 JSON으로 정규화한 SHA-256이다.
 
-1. 입력 형식 검사(3.3). 실패 → 400, 저장 없음.
-2. **조건부 UPDATE로 run 소비**: `ScoreRun.objects.filter(id=run_id, player=request.player, status="issued", expires_at__gt=now).update(status=<판정>, decided_at=now, request_digest=..., reason_code=...)`.
-   - 판정(accepted/flagged)은 UPDATE 전에 계산한다(3.3~3.4). 판정에 쓰는 값은 요청 본문과 run 행뿐이라 계산 중 경합이 없다.
-   - 영향받은 행이 1이면 계속 진행. 0이면 run을 다시 읽어서:
-     - 없거나 다른 Player 소유 → 404 `run_not_found`(존재 여부를 노출하지 않음).
-     - 이미 결정됐고 `request_digest`가 같음 → **이전 결과를 그대로 200으로 반환**(응답 유실 후 재시도 대응).
-     - 이미 결정됐고 digest가 다름 → 409 `run_already_submitted`.
-     - 만료 → `status=rejected, reason_code=expired`로 바꾸고 410.
-   - 조건부 UPDATE는 SQLite에서도 원자적이다. `select_for_update()`는 SQLite에서 아무 효과가 없으므로 이 설계는 행 잠금에 의존하지 않는다.
-3. `ScoreAttempt` 생성(`run` OneToOne 유니크라 같은 run의 두 번째 시도는 DB에서 실패), `PlayLog` 생성(3.4).
-4. 최고점 반영(`accepted`일 때만): `Score.objects.get_or_create(player=...)`(부분 유니크 제약이 동시 생성을 막고, 충돌 시 `IntegrityError`를 잡아 다시 읽음) → `Score.objects.filter(player=..., score__lt=new).update(score=new, last_played_at=now)` 조건부 UPDATE. 서로 다른 run이 같은 Player 최고점을 동시에 갱신해도 큰 값이 남는다.
-5. 중간 어디서든 예외가 나면 트랜잭션 전체가 롤백되어 run은 `issued`로 남는다. 클라이언트는 같은 본문으로 재시도할 수 있다.
+**상태 전이표.** 모든 경우를 하나의 `transaction.atomic()`에서 처리한다. "쓰는 행"에 없는 행은 만들거나 바꾸지 않는다.
 
-응답: `{player_id, public_tag, display_name, score, status: created|updated|kept, run_status: accepted|flagged}`. 기존 `nickname` 키도 `display_name`으로 채워 유지한다.
+| # | 조건 | HTTP / `code` | 쓰는 행 |
+|---|---|---|---|
+| 1 | 본문 형식 오류(3.3 입력 규칙) | 400 `invalid_body` | 없음 |
+| 2 | run이 없거나 다른 Player 소유 | 404 `run_not_found` | 없음 |
+| 3 | run `issued`, 만료 | 410 `run_expired` | run: `rejected`, `reason_code=expired`, digest, 영수증 |
+| 4 | run `issued`, 정합성 위반(클리어·시간, 3.3) | 422 `clear_mismatch` / `time_exceeds_wall_clock` | run: `rejected`, reason, evidence, digest, 영수증 |
+| 5 | run `issued`, 통과 | 201(최고점 신규) / 200 | run: `accepted`, digest, 영수증 · attempt(`accepted`) · 로그 · 최고점 |
+| 6 | run `issued`, 상한·로그 정합성 위반 | 200, `run_status=flagged` | run: `flagged`, reason, evidence, digest, 영수증 · attempt(`flagged`) · 로그(있으면) · 최고점 반영 없음 |
+| 7 | run 이미 결정됨, 같은 digest | 저장된 `receipt_status` | 없음. 저장된 `receipt_body`를 돌려주되 `run_status`만 현재 run 상태로 갱신(관리자 판정 반영) |
+| 8 | run 이미 결정됨, 다른 digest | 409 `run_already_submitted` | 없음 |
 
-- 동시성 테스트는 PostgreSQL에서만 의미가 있으므로 PR 3a에서 CI Django 잡에 PostgreSQL 서비스 매트릭스를 추가한다(동일 run 병렬 제출, 같은 Player 다른 run 병렬 제출, 저장 중 예외 후 재시도).
+- 3·4·5·6은 **조건부 UPDATE로 run을 소비**한다: `ScoreRun.objects.filter(id=run_id, player=request.player, status="issued").update(status=..., decided_at=now, reason_code=..., evidence=..., request_digest=..., receipt_status=..., receipt_body=...)`. 판정과 응답 본문은 UPDATE 전에 계산한다(입력은 본문과 run 행뿐). 영향받은 행이 0이면 run을 다시 읽어 2·7·8로 보낸다. 조건부 UPDATE는 SQLite에서도 원자적이며, `select_for_update()`(SQLite에서 무효)에 의존하지 않는다.
+- 3·4는 오류 응답이지만 예외를 던지지 않고 정상 커밋한다. 그래서 같은 요청을 재시도하면 7로 같은 410/422가 나온다(200/409로 바뀌지 않음).
+- 5·6에서 attempt·로그·최고점 쓰기 중 예외가 나면 트랜잭션 전체가 롤백되어 run은 `issued`로 남고, 클라이언트는 같은 본문으로 재시도할 수 있다.
+- 최고점(5만): `Score.objects.get_or_create(player=p, defaults={"score": new, "nickname": p.display_name})`. Django 내장 `get_or_create`는 경쟁 삽입의 `IntegrityError`를 자체 savepoint로 잡고 다시 읽는다(부분 유니크 제약이 근거). 새로 만들었으면 `created`. 아니면 `Score.objects.filter(player=p, score__lt=new).update(score=new, last_played_at=now)`의 영향 행 수로 `updated`/`kept`를 정하고, `kept`면 `filter(player=p).update(last_played_at=now)`로 활동 시각만 갱신한다(`update()`는 `auto_now`를 적용하지 않으므로 명시). `last_played_at`의 의미는 지금과 같이 "마지막으로 accepted 판을 제출한 시각"이다.
+- 응답(영수증 본문): `{player_id, public_tag, display_name, nickname(=display_name), score, status: created|updated|kept|null, run_status: accepted|flagged|rejected, code?}`. flagged·rejected는 `status=null`.
+- 동시성 테스트는 PostgreSQL에서만 의미가 있으므로 PR 3a에서 CI Django 잡에 PostgreSQL 서비스를 추가한다(동일 run 병렬 제출, 같은 Player 다른 run 병렬 제출과 최초 최고점 경쟁, 저장 중 예외 후 재시도, 만료·거부 후 재시도, 정상 저장 후 응답 유실 재시도, 관리자 판정 후 재시도).
 
 ### 3.3 입력·시간·점수 검사
 
-입력 규칙:
+입력 규칙(위반 → 표 1번):
 
-- `score`, `base_score`: 정수(JSON number, 소수부 없음), 0 이상, DB 정수 범위(2^31-1) 이하. 문자열·bool·NaN·Infinity는 400. 지금처럼 0으로 바꿔 저장하지 않는다.
-- `play_seconds`: 유한 실수, 0 이상, 초 단위, 소수 둘째 자리까지 의미 있음.
-- `is_clear`: JSON bool만 허용.
-- `client_version`: 허용 목록 또는 최소 버전 이상. 미달이면 400 `client_outdated`.
+- `score`, `base_score`: JSON 정수(소수부 없음), 0 이상, 2^31-1 이하. 문자열·bool·NaN·Infinity 거부. 지금처럼 0으로 바꿔 저장하지 않는다.
+- `play_seconds`: 유한 실수, 0 이상, 초 단위.
+- `is_clear`: JSON bool.
+- `client_version`: 최소 버전 이상(미달은 400 `client_outdated`).
+- 본문 전체 64KB 이하.
 
 정합성 규칙(상수는 설정값):
 
-- 클리어: `is_clear`이면 `play_seconds >= CLEAR_TIME_SEC - 1` 이고 `score == round(base_score * 1.5)`. 아니면 `score == base_score`. 위반 → `rejected`(`clear_mismatch`).
-- 시간: `play_seconds <= (now - issued_at) + 5초`. 게임 타이머는 일시정지·업그레이드 선택 시간을 빼므로 실제 경과보다 짧거나 같아야 한다. 위반 → `rejected`(`time_exceeds_wall_clock`).
-- 만료: run은 발급 후 6시간. 엔드리스로 계속 진행할 수 있어 고정 최대 플레이 시간 대신 만료를 상한으로 쓴다.
-- 점수 상한: `base_score <= SCORE_BASE_ALLOWANCE + SCORE_MAX_PER_SECOND * play_seconds`. 초반 고정 여유(`SCORE_BASE_ALLOWANCE`)는 배지 스킵 점수(`upgradeSystem`의 `skipScore`)처럼 시간과 무관하게 들어오는 점수를 덮고, 초당 상한은 엔드리스 구간의 최대 처치 속도까지 포함해야 한다.
-  - 보정 표본: 기존 일반 랭킹 값은 검증되지 않았으므로 쓰지 않는다. 대신 (1) event-server가 계산한 `EventRun` 점수(같은 `src/core` 규칙이지만 일반 게임과 규칙 차이가 있을 수 있음을 확인), (2) 개발자가 직접 플레이한 정상 표본, (3) 공통 엔진이 생기면 시뮬레이션 상한을 쓴다.
-  - 위반 → `flagged`(`score_above_cap`). 오탐 가능성이 있어 거부하지 않는다.
-- `flagged` 처리: 랭킹에서 제외, 최고점에 반영하지 않음. 관리자가 승인하면 같은 트랜잭션에서 run·attempt를 `accepted`로 바꾸고 원래 `played_at`을 유지한 채 최고점을 재계산한다. 거부하면 `rejected`로 바꾸고 attempt를 지운다(사유는 run에 남음). 검토 기한·근거 보존은 D11.
-- 클라이언트 표시: 응답 `run_status=flagged`면 "기록이 검토 대기 중"을 보여 준다(지금 UI는 `status`만 본다).
+- 클리어 점수: 브라우저는 `Math.round(baseScore * 1.5)`로 계산한다. 음이 아닌 정수에서 이것은 **`(3 * base_score + 1) // 2`** 와 같다(파이썬 `round()`는 짝수 반올림이라 쓰지 않는다). 경계: 짝수 base는 정확히 1.5배(`base=822 → 1233`), 홀수 base는 .5 올림(`base=3 → 5`, `base=823 → 1235`).
+  - `is_clear`이면 `play_seconds >= CLEAR_TIME_SEC - 1` 이고 `score == (3*base_score+1)//2`. 아니면 `score == base_score`. 위반 → 표 4번 `clear_mismatch`.
+- 시간: `play_seconds <= (now - issued_at) + 5초`. 게임 타이머는 일시정지·업그레이드 선택 시간을 빼므로 실제 경과보다 짧거나 같아야 한다. 위반 → 표 4번 `time_exceeds_wall_clock`.
+- 만료: 발급 후 6시간 → 표 3번.
+- 점수 상한: `base_score <= SCORE_BASE_ALLOWANCE + SCORE_MAX_PER_SECOND * play_seconds`. 위반 → 표 6번 `score_above_cap`.
+  - 보정 표본: 기존 일반 랭킹 값(미검증)은 쓰지 않는다. 개발자가 직접 플레이한 정상 표본과, 일반 게임과 이벤트 게임의 점수 규칙 차이를 실제로 비교한 뒤에만 `EventRun` 점수를 쓴다. 비교 결과와 상수 근거는 PR 3b 본문에 남긴다.
+- `flagged` 처리: 공개 랭킹에서 제외(3.5), 최고점 미반영. 관리자 승인 → 한 트랜잭션에서 run·attempt를 `accepted`로(조건부 UPDATE `status="flagged"`), 원래 `played_at` 유지, 최고점 조건부 갱신. 거부 → `rejected`로 바꾸고 attempt·로그를 지운다(run의 reason·evidence는 남음). 14일 안에 검토되지 않으면 관리 명령이 거부와 같은 처리를 한다(D11, PR 3b).
+- 클라이언트 표시: `run_status=flagged`면 "기록 검토 대기", `rejected`면 사유별 안내.
 
 ### 3.4 플레이 로그 정합성 검사
 
-**점수와 플레이 로그를 한 요청으로 저장**하는 것을 추천한다(3.2 본문의 `playlog`). 순서·누락 문제가 사라지고, 같은 트랜잭션에서 저장되므로 로그가 점수와 따로 바뀔 수 없다.
+**점수와 플레이 로그를 한 요청으로 저장**한다(3.2 본문의 `playlog`, PR 4).
 
-- 소유권: 로그는 run의 Player 것만 저장된다. `PlayLog.run` OneToOne으로 1 run 1 로그.
-- 불변성: run이 결정된 뒤 같은 run의 로그 갱신 요청은 거부한다. 새 경로 로그는 `update_or_create`를 쓰지 않는다.
-- 대조 규칙:
-  - `play_seconds` 차이 ≤ 0.01(같은 값을 두 번 보내는 구조라 사실상 일치해야 함). 서버는 로그의 `play_seconds`를 점수 본문 값으로 저장한다.
-  - `is_clear`, `final_score`는 점수 본문과 같아야 한다(한 요청이므로 서버가 채움).
-  - `len(snapshots) == floor(play_seconds / 60)` (±1 허용, 최대 120개 잘림 고려). 60초 미만이면 0개.
-  - 마지막 스냅샷의 `kills` ≤ `kills_total`, 스냅샷의 `t_sec`가 증가 순서.
-  - 위반 → `flagged`(`playlog_mismatch`).
-- 로그 누락: 새 경로에서 `playlog`가 없으면 `flagged`(`playlog_missing`)로 저장한다(D12에서 거부로 바꿀 수 있음).
-- 구 경로 호환: `POST /api/playlogs/`는 구 클라이언트용으로 유지하되 새 경로 run과 결합하지 않는다(`run` null, `player` null). 새 클라이언트는 이 엔드포인트를 쓰지 않는다.
-- 이 대조는 **클라이언트가 보낸 두 값 사이의 정합성 신호**일 뿐이다.
+- 입력 필드: `playlog` 안의 카운터(`kills_total`, `*_hits`), `started_at`, `snapshots`만 받는다.
+- 파생 필드: `PlayLog.play_seconds`, `final_score`, `is_clear`, `ended_at`은 서버가 점수 본문과 서버 시각으로 채운다. 같은 요청의 값이므로 따로 비교하지 않는다.
+- 소유·유일성: `PlayLog(player, score_run)` OneToOne으로 1 run 1 로그. 키는 2.3의 `player:`/`srun:` 규칙.
+- 불변성: 새 경로 로그는 표 5·6번에서만 만들어지고 이후 갱신하는 API가 없다. 재시도(표 7번)는 아무것도 쓰지 않는다.
+- 크기 한도: `snapshots` 최대 120개(기존과 같음), 카운터 각 0~10^6, 본문 64KB. 넘으면 표 1번.
+- 대조 규칙(위반 → 표 6번 `playlog_mismatch`):
+  - `len(snapshots)`가 `floor(play_seconds / 60)`과 ±1 이내(120개 잘림 고려). 60초 미만이면 0개.
+  - 스냅샷 `t_sec`가 증가 순서이고 마지막 `t_sec <= play_seconds + 1`.
+  - 마지막 스냅샷 `kills <= kills_total`.
+- 로그 누락(`playlog` 없음, PR 4 이후 새 경로): 표 6번 `playlog_missing`. **attempt는 `flagged`로 저장하고 `PlayLog` 행은 만들지 않는다**(D12).
+- 구 `POST /api/playlogs/`: 구 클라이언트용으로 유지하되 `score_run__isnull=True` 행만 조회·갱신하고 예약 접두어를 거부한다(2.3).
+- 이 대조는 **클라이언트가 보낸 값 사이의 정합성 신호**일 뿐이다.
 
-### 3.5 랭킹 조회 변경
+### 3.5 공개 기준과 랭킹 조회
 
-- 새 모드(`SCORES_LEADERBOARD_BY_PLAYER=on`) 집계 대상: `source=run AND status=accepted AND player.is_banned=false` + `source=legacy AND player.is_legacy=true`(백필된 레거시, D9). `source=legacy AND player IS NULL`(백필 안 된 무인증 행)은 **포함하지 않는다**. 그래서 플래그를 켜기 전에 호환 쓰기 종료와 최종 백필이 끝나야 한다(4.3).
-- 중복 제거 키는 `player_id`. 정렬은 현재와 같이 `-score, -played_at`(같은 점수면 최근 기록 우선)이고 마지막 tie-breaker로 `id`를 추가해 결과를 안정화한다. Player별 최고 행을 고른 뒤 전역 정렬하고 LIMIT을 건다.
-- 구현은 PostgreSQL `DISTINCT ON`에 의존하지 않고 SQLite에서도 도는 서브쿼리/윈도 함수(`Window(RowNumber())`, SQLite 3.25+)로 한다.
-- 응답 `[{player_id, public_tag, nickname(=현재 display_name), score, play_seconds, is_legacy}]`. 프론트는 `public_tag`를 항상 표시하고, 레거시 행에는 "이전 기록" 표시를 붙이며, 내 기록 강조는 `player_id`로 한다.
-- 플래그를 끈 모드(호환 모드)도 새 코드에서는 `status=accepted` 또는 `status` 없는 레거시 행만 집계한다. 단, 닉네임 기준이라 동명 Player가 다시 합쳐진다. 이것은 롤백 시 감수하는 품질 저하다(4.4).
+**공통 공개 기준**은 `status`·`run` 칼럼을 만드는 **PR 3a에서** 기존 GET(닉네임 모드)과 이후 새 GET(Player 모드)에 똑같이 적용한다. 그래서 PR 3b가 `flagged`를 만들기 시작할 때 이미 기존 랭킹에서도 제외된다.
+
+```text
+공개(attempt) =
+    ( run IS NULL  AND (status IS NULL OR status = 'accepted') )   # 레거시: 구 프로세스·호환 경로·기존 데이터
+ OR ( run IS NOT NULL AND status = 'accepted' )                     # 새 경로
+ AND ( player IS NULL OR player.is_banned = false )                 # ban은 두 갈래 모두에 적용
+```
+
+- 닉네임 모드(`SCORES_LEADERBOARD_BY_PLAYER=off`, PR 3a부터): 공개 attempt를 닉네임으로 중복 제거. 동명 Player는 합쳐진다(지금과 같은 품질).
+- Player 모드(PR 7, 플래그 on): 공개 attempt 중 `player IS NOT NULL`만 대상으로 `player_id`로 중복 제거. 레거시는 백필되어 레거시 Player가 붙은 행만 나온다. 그래서 켜기 전에 최종 백필이 끝나야 한다(4.3).
+- 정렬은 `-score, -played_at, -id`(같은 점수면 최근 기록 우선, `id`로 안정화). Player별 최고 행을 고른 뒤 전역 정렬하고 LIMIT. `DISTINCT ON` 대신 `Window(RowNumber())`로 SQLite·PostgreSQL 모두 지원.
+- 응답 `[{player_id, public_tag, nickname(=현재 display_name), score, play_seconds, is_legacy}]`. 프론트는 태그를 항상 표시하고, 레거시 행에 "이전 기록"을 붙이며, 내 기록 강조는 `player_id`로 한다.
+- 테스트(PR 3a·PR 7): 두 모드 각각에서 NULL 레거시 행(구 프로세스 INSERT 재현), 호환 경로 행, 백필된 레거시, flagged, ban된 새 경로 Player, ban된 레거시 Player의 노출 여부.
 
 ---
 
@@ -323,42 +370,51 @@ D3의 추천은 **쿠키**다.
 | 마이그레이션 | 내용 | 의존 |
 |---|---|---|
 | `players.0001_initial` | `Player`, `PlayerCredential`, `PlayerNameChange` | `auth`(swappable `AUTH_USER_MODEL`) |
-| `scores.0005_player_run` | `ScoreRun`, `ScoreAttempt.player/run/source/status`, `Score.player` + 부분 유니크 | `scores.0004`, `players.0001` |
-| `playlogs.0003_player_run` | `PlayLog.player/run` | `playlogs.0002`, `players.0001`, `scores.0005` |
-| `scores.0006_backfill_legacy_players` | 데이터 이동(4.3) | `scores.0005`, `players.0001` |
+| `scores.0005_player_run` | `ScoreRun`, `ScoreAttempt.player/run/status`, `Score.player` + 부분 유니크 | `scores.0004`, `players.0001` |
+| `playlogs.0003_player_run` | `PlayLog.player/score_run` | `playlogs.0002`, `players.0001`, `scores.0005` |
+| `scores.0006_backfill_legacy_players` | 1차 백필(4.3) | `scores.0005`, `players.0001` |
 
 데이터 마이그레이션은 역사 모델(`apps.get_model`)만 쓰고 현재 모델 코드를 import하지 않는다.
 
 ### 4.3 백필과 전환 순서
 
 1. **PR 3a 배포 시점부터 쓰기를 구분한다.**
-   - 인증 새 경로: `source=run`, `player`·`run` 채움.
-   - 무인증 호환 경로(구 클라이언트): `source=legacy`, `player=null`, `status=accepted`. 호환 경로의 `Score` 조회는 `player__isnull=True` 행으로만 한정해, 같은 표시 이름을 쓰는 새 경로 Player의 최고점 행을 건드리지 않게 한다.
-   - 새 경로도 `ScoreAttempt.nickname`에 표시 이름 스냅샷을 채운다(호환 모드 랭킹과 신고 대응용). `Score.nickname`도 채우지만 호환 경로는 위 조건 때문에 이 행을 읽지 않는다.
-2. **1차 백필**(`scores.0006`, 운영 배포 시 자동 실행): `source=legacy AND player IS NULL`인 `ScoreAttempt`와 `player IS NULL`인 `Score`를 닉네임별로 묶어 레거시 Player를 만들고 연결한다.
-   - 닉네임 하나당 레거시 Player 하나(`is_legacy=True`, `legacy_nickname`, `display_name`=원래 닉네임, `legacy_batch="0006"`, 자격 증명 없음). 이미 같은 `legacy_nickname`의 레거시 Player가 있으면 재사용한다(재실행 가능).
-   - 대소문자만 다른 닉네임은 별개로 둔다(현재 동작과 동일).
-   - 같은 닉네임의 `Score` 행이 여러 개면: 대표 행(최고 `score`, 같으면 최근 `last_played_at`, 같으면 작은 `id`)에만 `player`를 채우고, 나머지는 그대로(`player=null`) 보존한다. 새 코드는 `player=null`인 `Score`를 읽지 않는다. 마이그레이션 출력에 중복 개수를 남긴다.
-   - 배치 처리(예: 1,000행 단위 `bulk_update`), `player IS NULL` 조건이라 중단 후 재실행하면 남은 행만 처리한다. 원래 `played_at`·`created_at`·행 수를 바꾸지 않는다.
-   - 대량 백필이 배포 시간을 넘길 수 있으면 같은 로직을 관리 명령(`manage.py backfill_legacy_players`)으로도 제공하고, 마이그레이션은 작은 데이터에서만 즉시 처리하게 한다(스테이징 측정 후 결정).
-3. **호환 쓰기 종료**: `SCORES_REQUIRE_PLAYER=on`, `SCORES_REQUIRE_RUN=on`. 무인증 제출은 401/400.
-4. **최종 백필 + 대조**: `manage.py backfill_legacy_players` 재실행 → `source=legacy AND player IS NULL` 행이 0인지 확인. 레거시 Player 수, 연결된 행 수, 기간별 랭킹 상위 N이 전환 전후 같은지(동명 분리 효과 제외) 리포트.
-5. **새 랭킹 활성화**: `SCORES_LEADERBOARD_BY_PLAYER=on`.
+   - 인증 새 경로: `run`·`player`·`status` 채움.
+   - 무인증 호환 경로(PR 3a 이후 코드): `run=null`, `player=null`, `status=accepted`. 호환 경로의 `Score` 조회·갱신은 `player__isnull=True` 행으로 한정해, 같은 표시 이름을 쓰는 새 경로 Player의 최고점 행을 건드리지 않는다.
+   - 마이그레이션 직후 잠시 도는 **구 프로세스**는 새 칼럼을 모르고 모두 NULL로 쓴다. 레거시 판별을 `run IS NULL`로 하므로(2.3) 이 행도 백필·공개 기준·누락 검사에 그대로 잡힌다.
+   - 새 경로도 `ScoreAttempt.nickname`에 표시 이름 스냅샷을 채운다.
+2. **백필 알고리즘**(`scores.0006`과 관리 명령 `backfill_legacy_players`가 같은 함수를 씀):
+   - **단일 실행 보장**: 관리 명령은 PostgreSQL advisory lock(`pg_try_advisory_lock`)을 잡고, 못 잡으면 바로 종료한다. 레거시 Player의 자연키는 `legacy_nickname`(레거시 한정 부분 유니크)이라 동시에 돌더라도 같은 닉네임의 레거시 Player가 둘 생기지 않는다(`get_or_create`).
+   - **시도 연결**: `ScoreAttempt`의 `run IS NULL AND player IS NULL` 행을 닉네임별로 레거시 Player에 연결한다. 이미 있는 레거시 Player는 재사용. 대소문자만 다른 닉네임은 별개.
+   - **최고점 대표행**: 닉네임별로, 레거시 Player에 이미 연결된 대표 `Score` 행(있으면)과 `player IS NULL`인 같은 닉네임 후보 행들을 **함께 비교**해 최고(`score` 내림차순 → `last_played_at` 내림차순 → `id` 오름차순) 한 행을 고른다. 한 트랜잭션에서 레거시 Player 행을 잠그고(PostgreSQL `select_for_update`, 백필은 운영·스테이징 PostgreSQL에서만 실행), 대표가 바뀌면 기존 대표의 `player`를 먼저 null로 바꾼 뒤 새 대표에 연결한다(부분 유니크를 깨지 않음). 대표가 아닌 행은 `player=null`로 보존한다.
+   - 배치 처리(예: 닉네임 500개 단위 트랜잭션). 조건이 `player IS NULL`이라 중단 후 재실행하면 남은 행만 처리한다. 원래 `played_at`·`created_at`·행 수는 바꾸지 않는다.
+   - 대량이면 마이그레이션은 작은 데이터에서만 즉시 처리하고 나머지는 관리 명령으로 돌린다(스테이징 측정 후 결정, PR 6).
+3. **호환 쓰기 종료**: `SCORES_REQUIRE_PLAYER=on`, `SCORES_REQUIRE_RUN=on`(환경 변수). 무인증 제출은 401/400.
+4. **배수(drain) 확인**: Railway는 환경 변수 변경 시 재배포하며, 새 배포가 healthy가 된 뒤 이전 배포를 내린다. 다음을 모두 확인한 뒤 다음 단계로 간다.
+   - `/health/`가 현재 플래그 값(또는 배포 ID)을 돌려주도록 PR 8에서 확장하고, 이전 배포가 종료됐음을 Railway에서 확인.
+   - 종료 후 gunicorn 요청 타임아웃(기본 30초)만큼 더 기다린다.
+   - 플래그 적용 시각 `T` 이후 `run IS NULL`인 `ScoreAttempt` 생성이 0건.
+5. **최종 백필 + 대조**: `backfill_legacy_players` 실행 후 다시 한 번 실행(두 번째 실행에서 변경 0건이어야 함). `run IS NULL AND player IS NULL` 시도가 0건인지 확인. 레거시 Player 수·연결 행 수·기간별 랭킹 상위 N을 리포트.
+6. **새 랭킹 활성화**: `SCORES_LEADERBOARD_BY_PLAYER=on`.
 
-3~5는 PR 8(전환)에서 운영 절차로 실행하고, 각 단계의 통과 기준을 체크리스트로 남긴다.
+3~6은 PR 8에서 운영 절차로 실행하고 단계별 통과 기준을 체크리스트로 남긴다.
+
+PR 6 통합 테스트(하나의 시나리오): 같은 닉네임 `Score` 중복 2행 + 시도 → 1차 백필 → 구 프로세스 INSERT(새 칼럼 NULL) 재현 + 같은 닉네임의 더 높은 새 최고점 행 → 최종 백필(대표 교체 확인) → 재실행(변경 0건) → 두 실행 동시 시작(하나만 진행).
 
 ### 4.4 롤백
 
-- **운영 롤백 = 코드·플래그 전환.** 새 쓰기가 시작된 뒤에는 이것만 쓴다.
-  - `SCORES_LEADERBOARD_BY_PLAYER=off`: 닉네임 기준 호환 모드 랭킹으로 돌아간다. `flagged`/ban 기록은 호환 모드에서도 계속 제외된다(호환 모드 GET도 새 코드이므로). 동명 Player는 다시 합쳐져 보인다.
-  - `SCORES_REQUIRE_*=off`: 무인증 제출을 다시 받는다(`source=legacy`, `player=null`로 저장되므로 이후 다시 백필 가능).
-  - 이전 버전 코드로 되돌리기(재배포)는 가능하지만, **구버전 GET은 `status`를 읽지 않으므로 `flagged` 기록이 랭킹에 노출되고 ban도 무시된다.** 이 노출을 감수할 수 있을 때만 쓴다.
-- **물리적 역마이그레이션**(`migrate scores 0004` 등)은 신규 run 쓰기가 시작되기 전에만 허용한다. 그 뒤에 실행하면 `ScoreRun`, 판정, Player 귀속이 사라진다. 꼭 필요하면 먼저 `ScoreRun`/`Player`/`PlayerCredential`을 내보내고 복구 절차를 스테이징에서 검증한다.
-- 역함수 범위:
-  - `scores.0006` 역함수: `legacy_batch="0006"`인 레거시 Player에 연결된 `ScoreAttempt(source=legacy)`/`Score`의 `player`만 null로 되돌리고, 그 레거시 Player 중 **다른 데이터가 참조하지 않는 것만** 삭제한다. 새 경로 행과 관리자가 수정한 Player는 건드리지 않는다.
-  - `scores.0005`/`playlogs.0003`/`players.0001` 역방향은 Django 기본 스키마 역전환이며 위 조건에서만 쓴다.
-- 스테이징 검증(PR 6 완료 조건): 운영 DB를 PostgreSQL 스테이징에 복원 → 정방향 마이그레이션 → 새 경로·호환 경로 쓰기 → 플래그 롤백 → 코드 롤백 → 재적용 → 백필 재실행. 각 단계에서 행 수와 랭킹 결과를 비교한다(`docs/railway_staging.md`).
-- 최종 정리(호환 경로 코드 제거, `Score.nickname` 의존 제거)는 안정화 후 별도 PR로 하고, 그 PR부터는 코드 롤백 범위가 줄어듦을 명시한다.
+- **운영 롤백 = 플래그 전환 + PR 3a 이상 코드로의 코드 롤백.**
+  - `SCORES_LEADERBOARD_BY_PLAYER=off`: 닉네임 모드로 돌아간다. 공통 공개 기준(3.5) 덕분에 `flagged`·ban은 계속 제외되고, 동명 Player만 다시 합쳐진다.
+  - `SCORES_REQUIRE_*=off`: 무인증 제출을 다시 받는다(`run=null`, `player=null`로 저장되므로 이후 다시 백필 가능).
+  - **코드 롤백 하한은 PR 3a가 포함된 릴리스**다. 이 릴리스부터 호환 경로가 `player IS NULL` 행만 다루고 공개 기준을 적용한다.
+- **PR 3a 이전 코드로 되돌리기**는 쓰기를 멈춘 상태에서만 한다. 그 코드는 `Score`를 닉네임만으로 골라 새 경로 Player의 최고점 행을 갱신할 수 있고, `flagged`를 노출하며 ban을 무시하기 때문이다. 방법: 점수 POST를 503으로 막는 유지보수 플래그(PR 3a에서 함께 추가)를 켠 뒤 되돌리고, 복귀할 때까지 제출을 받지 않는다.
+- **물리적 역마이그레이션**은 보존해야 할 쓰기가 생기기 전에만 허용한다.
+  - `players.0001`: 실제 브라우저가 Player를 발급받기 시작하는 시점은 프론트 전환(PR 5) 배포다. 그 전에는 Player·자격 증명 행이 테스트용뿐이라 되돌릴 수 있다. PR 5 배포 후에는 되돌리지 않는다(되돌리면 모든 사용자의 자격 증명과 연결이 사라진다).
+  - `scores.0005`/`playlogs.0003`: 새 경로 run이 하나라도 생긴 뒤에는 되돌리지 않는다.
+  - 그래도 필요하면 `ScoreRun`·`Player`·`PlayerCredential`·`PlayerNameChange`를 먼저 내보내고 복구 절차를 스테이징에서 검증한 뒤에만 한다.
+- **`scores.0006` 역함수 범위**: `legacy_batch="0006"`이고 `legacy_modified=False`인 레거시 Player에 연결된 `run IS NULL` 시도·`Score`의 `player`만 null로 되돌리고, 그 Player 중 남은 참조가 없는 것만 지운다. 관리자 수정·이전·ban 같은 사람의 조치는 해당 레거시 Player에 `legacy_modified=True`를 남기므로(PR 3b·PR 9의 관리자 액션이 설정) 역함수가 건드리지 않고 건수만 출력한다. 이전으로 다른 Player에 옮겨진 시도는 애초에 조건에 걸리지 않는다. 관리 명령으로 실행된 최종 백필도 같은 `legacy_batch` 값을 쓴다.
+- 스테이징 검증(PR 6 완료 조건): 운영 DB를 PostgreSQL 스테이징에 복원 → 정방향 → 새 경로·호환 경로·구 프로세스 쓰기 → 플래그 롤백 → PR 3a 릴리스로 코드 롤백 → 재적용 → 백필 재실행. 단계마다 행 수와 랭킹 결과를 비교한다(`docs/railway_staging.md`).
+- 최종 정리(호환 경로 제거, `Score.nickname` 의존 제거)는 안정화 후 별도 PR로 하고, 그 PR부터 코드 롤백 하한이 올라감을 명시한다.
 
 ### 4.5 레거시 기록 소유권
 
@@ -379,17 +435,23 @@ D3의 추천은 **쿠키**다.
 - `limit<=0` 동작은 "현재 동작 고정" 테스트로 남기고, 바꿀지는 PR 7에서 결정(추천: 0 이하이면 기본값 10).
 - 완료 조건: 현재 코드로 통과. 이후 PR의 회귀 기준.
 
-### PR 2. `players` 앱: Player, 기기별 자격 증명, 인증, 스로틀 (선행: D2, D3, D5)
+### PR 2. `players` 앱: Player, 기기별 자격 증명, CSRF, 인증, 스로틀 (선행: D2, D3, D5)
 
-- 파일: `backend/players/{models,views,urls,authentication,throttles,admin,tests}.py`, `backend/players/migrations/0001_initial.py`, `backend/config/settings.py`(`INSTALLED_APPS`, 캐시, 스로틀 비율, `NUM_PROXIES`), `backend/config/urls.py`(`api/players/`).
-- 내용: 2.3~2.5. `POST /api/players/`(발급, 유효한 쿠키가 있으면 기존 Player 반환), `GET/PATCH /api/players/me/`(표시 이름 규칙, 변경 이력, 변경 속도 제한), `DELETE /api/players/me/credential`(이 기기 로그아웃). `public_tag` 충돌 재시도.
-- 테스트: 원문 비밀값 미저장, 만료·폐기·위조 자격 증명 401과 `WWW-Authenticate`/본문 코드, ban 403, 발급 429 + `Retry-After`, 표시 이름 정규화(제어 문자, 양방향 문자, NFKC 후 길이, casefold 길이), 태그 충돌 재시도, CSRF 없는 상태 변경 거부, 인증 클래스가 기존 이벤트/계정 뷰에 적용되지 않음.
-- 완료 조건: 기존 테스트 통과, 새 API 단독 동작.
+- 파일: `backend/players/{models,views,urls,authentication,throttles,admin,tests}.py`, `backend/players/management/commands/purge_orphan_players.py`, `backend/players/migrations/0001_initial.py`, `backend/config/settings.py`(`INSTALLED_APPS`, 공유 캐시, 스로틀 비율, `NUM_PROXIES`), `backend/config/urls.py`(`api/players/`).
+- 내용: 2.3~2.5. `GET /api/players/csrf/`, `POST /api/players/`, `GET/PATCH /api/players/me/`(이름 규칙, 변경 이력, 하루 1회 제한), `DELETE /api/players/me/credential`. 모든 비안전 뷰에 `csrf_protect`. 태그 충돌 재시도. 슬라이딩 만료와 `Set-Cookie` 재발행. 고아 Player 정리 명령.
+- 테스트: 원문 비밀값 미저장, 만료·폐기·위조 자격 증명 401과 `WWW-Authenticate`/본문 코드, ban 403, 429 + `Retry-After`, CSRF 토큰 없는/틀린 POST·PATCH·DELETE 403, 허용 안 된 `Origin` 403, 표시 이름 정규화(제어·양방향 문자, NFKC 후 길이, casefold 후 96자 이름 저장), 태그 충돌 재시도, 서버 만료 연장 시 쿠키 `Max-Age` 재발행, 인증 클래스가 이벤트/계정 뷰에 적용되지 않음.
+- 완료 조건: 기존 테스트 통과. 2.4의 두 호스트 구도 스테이징 검증 통과.
 
-### PR 3a. 스키마, run 발급, 원자적 제출 (플래그 뒤)
+### PR 3a. 스키마, run 발급, 원자적 제출, 공통 공개 기준 (플래그 뒤)
 
-- 파일: `backend/scores/{models,views,urls,services,tests}.py`, `backend/scores/migrations/0005_player_run.py`, `backend/playlogs/migrations/0003_player_run.py`, `backend/playlogs/models.py`, `backend/config/settings.py`(플래그), `.github/workflows/ci.yml`(Django 잡에 PostgreSQL 서비스 매트릭스 추가).
-- 내용: 2.3 스키마, `POST /api/scores/runs/`, 3.2 트랜잭션 계약(검사 규칙은 형식 검사만, 판정은 항상 accepted), 4.3-1의 쓰기 구분.
+- 파일: `backend/scores/{models,views,urls,services,tests}.py`, `backend/scores/migrations/0005_player_run.py`, `backend/playlogs/{models,views}.py`, `backend/playlogs/migrations/0003_player_run.py`, `backend/config/settings.py`(플래그, 유지보수 플래그), `.github/workflows/ci.yml`(Django 잡에 PostgreSQL 서비스 추가).
+- 내용:
+  - 2.3 스키마, `POST /api/scores/runs/`.
+  - 3.2 상태 전이표 중 1·2·3·5·7·8번(판정 규칙이 아직 없으므로 4·6번은 PR 3b). `playlog` 필드는 받지만 무시.
+  - 3.5 공통 공개 기준을 **기존 GET(닉네임 모드)에 적용**. Player 모드는 PR 7.
+  - 4.3-1의 쓰기 구분, 호환 경로 `Score`의 `player IS NULL` 한정.
+  - 구 `POST /api/playlogs/`의 예약 접두어 거부와 `score_run IS NULL` 한정(2.3).
+  - 점수 POST 유지보수 플래그(503).
 - 플래그 조합과 동작:
 
   | `SCORES_REQUIRE_PLAYER` | `SCORES_REQUIRE_RUN` | 자격 증명 없음 | 자격 증명 있음 + `run_id` 없음 | 잘못된 자격 증명 | 자격 증명 + `run_id` |
@@ -397,67 +459,65 @@ D3의 추천은 **쿠키**다.
   | off | off | 호환 경로 | 호환 경로(Player 무시) | 401 | 새 경로 |
   | on | off | 401 | 400 `run_required` | 401 | 새 경로 |
   | on | on | 401 | 400 `run_required` | 401 | 새 경로 |
-  | off | on | 허용하지 않는 조합(설정 검사에서 오류) | | | |
+  | off | on | 허용하지 않는 조합(설정 검사 오류) | | | |
 
-  "자격 증명 없음"과 "잘못된 자격 증명"을 구분한다. 잘못된 자격 증명은 플래그와 무관하게 401이다.
-- 테스트: 남의 run 404, 같은 run 같은 본문 재요청 → 같은 결과, 다른 본문 → 409, 만료 410, 저장 중 예외 후 run이 `issued`로 남고 재시도 성공, 호환 경로가 새 경로 Player의 `Score`를 갱신하지 않음(동명), PostgreSQL에서 동일 run 병렬 제출(하나만 성공), 같은 Player 다른 run 병렬 제출(최고점이 큰 값), 플래그 조합 전부.
-- 완료 조건: 플래그 off에서 PR 1 테스트 통과, SQLite/PostgreSQL 둘 다 통과.
+- 테스트: 3.2 마지막 항목의 동시성·재시도 시나리오 전부, 만료 후 재시도가 계속 410, 정상 저장 후 응답 유실 재시도가 같은 영수증, 최초 최고점 `created`와 `Score` 초기값(`score`, `nickname`), 호환 경로가 동명 새 경로 Player의 `Score`를 갱신하지 않음, 3.5 공개 기준 표(닉네임 모드), 구 프로세스 INSERT(새 칼럼 NULL) 행 공개, 플레이로그 구 API가 `score_run` 있는 행을 갱신하지 못함, 플래그 조합 전부.
+- 완료 조건: 플래그 off에서 PR 1 테스트 통과(공개 기준으로 의도적으로 바뀐 경우만 수정), SQLite/PostgreSQL 둘 다 통과.
 
 ### PR 3b. 판정 규칙과 flagged 검토
 
-- 파일: `backend/scores/validation.py`, `backend/scores/admin.py`, `backend/scores/tests.py`, `backend/config/settings.py`(상한 상수).
-- 내용: 3.3 입력·시간·클리어·상한 규칙, 사유 코드, 관리자 승인/거부 액션(run·attempt·최고점을 한 트랜잭션에서 갱신, 원래 시각 유지), ban 액션.
-- 테스트: 각 규칙 경계값(클리어 899/900초, 시간 허용 오차 ±5초, 상한 경계), 문자열·bool·NaN·큰 정수 400, 승인 후 최고점 재계산, 거부 후 랭킹·최고점 불변, 두 관리자가 동시에 같은 run을 처리(조건부 UPDATE로 하나만 반영).
-- 완료 조건: 상한 상수가 보정 표본(3.3) 기준으로 정해져 PR 본문에 근거가 있음.
+- 파일: `backend/scores/validation.py`, `backend/scores/admin.py`, `backend/scores/management/commands/expire_flagged_runs.py`, `backend/scores/tests.py`, `backend/config/settings.py`(상한 상수).
+- 내용: 3.3 입력·클리어·시간·상한 규칙(전이표 4·6번), 사유 코드와 `evidence`, 관리자 승인/거부(조건부 UPDATE, 원래 시각 유지, 최고점 재계산), ban 액션, 14일 미검토 자동 거부 명령. 레거시 Player에 대한 관리자 액션은 `legacy_modified=True`를 남긴다.
+- 테스트: 클리어 반올림(짝수 base 822→1233, 홀수 base 3→5·823→1235, 1234 거부), 클리어 899/900초, 시간 오차 ±5초, 상한 경계, 문자열·bool·NaN·큰 정수 400, 승인 후 최고점, 거부 후 랭킹·최고점 불변, 두 관리자 동시 처리, 판정 후 재요청이 현재 `run_status`를 담은 영수증.
+- 완료 조건: 상한 상수 근거(3.3 보정 표본, 일반/이벤트 규칙 비교)가 PR 본문에 있음. flagged가 기존 GET에 나오지 않음(PR 3a 공개 기준).
 
 ### PR 4. 플레이 로그 결합 저장 (백엔드)
 
-- 파일: `backend/scores/views.py`(본문의 `playlog` 처리), `backend/playlogs/{models,views,tests}.py`, `docs/playlogs.md`.
-- 내용: 3.4. 한 트랜잭션에서 `PlayLog(player, run)` 생성, 대조 규칙과 `playlog_mismatch`/`playlog_missing`, 새 경로 로그 불변. 구 `POST /api/playlogs/` 유지(run·player null).
-- 테스트: 60초 미만(스냅샷 0), 정확히 60초, 스냅샷 개수 ±1, 120개 잘림, 로그 누락 flagged, 같은 run 로그 재전송 거부, 구 엔드포인트 동작 불변.
-- 완료 조건: 기존 playlog 테스트·문서 갱신.
+- 파일: `backend/scores/views.py`, `backend/playlogs/{models,views}.py`, `backend/playlogs/tests.py`(**신설**, 지금 플레이로그 테스트 파일 없음), `docs/playlogs.md`.
+- 내용: 3.4. 전이표 5·6번 안에서 `PlayLog(player, score_run)` 생성, 입력/파생 필드 구분, 크기 한도, `playlog_mismatch`/`playlog_missing`.
+- 테스트: 새 경로 로그 연속 2건(복합 유니크 충돌 없음), 같은 문자열 키를 가진 구·신 로그 공존과 구 API가 신 로그를 못 바꿈, 로그 누락 시 attempt `flagged`이고 `PlayLog` 없음, 같은 점수 요청 재시도 시 로그 1개, 60초 미만(스냅샷 0)·정확히 60초·±1·120개 잘림, 크기 한도 초과 400, 구 엔드포인트 기존 동작.
+- 완료 조건: `docs/playlogs.md` 갱신.
 
 ### PR 5. 프론트엔드 전환
 
 - 파일: `src/api/scoreApi.js`, `src/scenes/GameScene.js`, `src/ui/overlayUi.js`, `src/ui/nicknameOverlay.js`, `src/ui/leaderboardOverlay.js`, `tests/frontend/scoreApi.test.js`(신설).
-- 내용: 쿠키 자격 증명(`credentials: "include"` + CSRF), 시작 시 run 발급(메뉴 시작과 재시작 버튼 경로 모두), 점수+로그 한 요청 제출, `run_status=flagged` 표시, 2.4의 재발급 규칙, 닉네임 확정 시 `PATCH /api/players/me/`. run 발급 실패 시 게임은 시작하되 "이번 판은 기록되지 않음"을 표시. 오프라인 기록 보관은 하지 않음(D12).
-- 테스트(`fakes.js` 패턴): 401만 재발급, 403/429/5xx 재발급 안 함, 진행 중 run에서 401 시 제출 생략, 재시작 시 새 run 발급, 이전 판의 늦은 응답이 새 판 상태를 덮지 않음, **`EventGameScene`(`serverControlled: true`)에서 일반 run 발급·점수 제출·로그 전송이 일어나지 않음**.
-- 완료 조건: `npm test` 통과, 로컬 dev-stack에서 메뉴 시작·재시작·flagged 표시 확인.
+- 내용: CSRF 토큰 초기화(2.4), `me` 확인 후 발급(탭 락), 시작 시 run 발급(메뉴 시작과 재시작 버튼 경로 모두), 점수+로그 한 요청 제출, `run_status`(flagged/rejected) 표시, 닉네임 확정 시 `PATCH /api/players/me/`, 태그 표시. run 발급 실패 시 게임은 시작하되 "이번 판은 기록되지 않음". 오프라인 보관 없음(D12).
+- 테스트(`fakes.js` 패턴): 401만 재발급, 403/429/5xx 재발급 안 함, 403 `csrf_failed` 시 토큰 재수신 1회, 진행 중 run에서 401 시 제출 생략, 재시작 시 새 run, 이전 판의 늦은 응답이 새 판을 덮지 않음, **`EventGameScene`(`serverControlled: true`)에서 일반 run 발급·점수 제출·로그 전송이 없음**.
+- 완료 조건: `npm test` 통과, 두 호스트 구도 스테이징에서 새 브라우저 첫 판 저장 확인. **이 PR 배포부터 `players.0001` 물리적 역전환 금지(4.4).**
 
 ### PR 6. 레거시 백필
 
-- 파일: `backend/scores/migrations/0006_backfill_legacy_players.py`, `backend/scores/management/commands/backfill_legacy_players.py`, `backend/scores/tests.py`.
-- 내용: 4.3-2, 4.4 역함수. `using=schema_editor.connection.alias`로 DB 별칭 존중.
-- 테스트(`MigrationExecutor`): 닉네임 N개 → 레거시 Player N개, 중복 `Score` 대표행 선택, 원래 시각·행 수 보존, 재실행 시 추가 생성 없음, 백필 후 새로 들어온 호환 행만 다음 실행에서 처리, 역함수가 새 경로 행·참조된 Player를 건드리지 않음, 역방향 후 재적용.
-- 완료 조건: 스테이징 PostgreSQL 복원본에서 4.4의 시나리오 통과, 실행 시간·잠금 시간 기록, 배치 크기 결정.
+- 파일: `backend/scores/migrations/0006_backfill_legacy_players.py`, `backend/scores/backfill.py`(공용 함수), `backend/scores/management/commands/backfill_legacy_players.py`, `backend/scores/tests.py`.
+- 내용: 4.3-2 알고리즘, 4.4 역함수, `schema_editor.connection.alias` 사용.
+- 테스트: 4.3 끝의 통합 시나리오, 원래 시각·행 수 보존, 역함수가 새 경로 행·`legacy_modified` Player를 건드리지 않음, 역방향 후 재적용.
+- 완료 조건: 스테이징 PostgreSQL 복원본에서 4.4 시나리오 통과, 실행 시간·잠금 시간·배치 크기 기록.
 
-### PR 7. Player 기준 랭킹 코드 (플래그 설치, 기본 off)
+### PR 7. Player 모드 랭킹 (플래그 설치, 기본 off)
 
 - 파일: `backend/scores/views.py`, `backend/scores/tests.py`, `src/ui/leaderboardOverlay.js`, `src/ui/overlayUi.js`.
-- 내용: 3.5. 태그 상시 표시, 레거시 표시, 내 기록 강조(`player_id`).
-- 테스트: 동명 두 Player 분리, 한 Player 여러 이름 1줄, flagged·ban 제외, `player IS NULL` 레거시 미포함, 동점 정렬·tie-breaker, 전역 정렬 후 LIMIT, SQLite·PostgreSQL 결과 동일, 플래그 off 시 호환 모드.
-- 완료 조건: 머지해도 플래그 off라 운영 동작 불변.
+- 내용: 3.5 Player 모드. 태그 상시 표시, 레거시 표시, 내 기록 강조. `limit<=0`을 기본값 10으로 바꾸는 결정 반영.
+- 테스트: 3.5 공개 기준 표(Player 모드), 동명 두 Player 분리, 한 Player 여러 이름 1줄, 미백필 레거시 미포함, 동점·tie-breaker, 전역 정렬 후 LIMIT, SQLite·PostgreSQL 동일 결과.
+- 완료 조건: 플래그 off라 운영 동작 불변.
 
 ### PR 8. 전환 (운영 절차 + 기본값 변경)
 
-- 파일: `backend/config/settings.py`(플래그 기본값), `docs/ranking_cutover.md`(신설 운영 체크리스트).
-- 내용: 4.3-3~5를 순서대로 실행하는 절차와 통과 기준.
-- 전환 시작 기준(날짜가 아니라 지표): 최근 7일 호환 경로 제출 비율이 X% 미만, 새 경로 4xx 비율이 Y% 미만, flagged 비율이 Z% 미만(오너가 수치 확정). 관리자 flagged 검토 도구(PR 3b) 동작 확인.
+- 파일: `backend/config/settings.py`(플래그 기본값), `backend/config/urls.py`(`/health/`에 플래그·배포 ID), `backend/scores/management/commands/ranking_cutover_report.py`, `docs/ranking_cutover.md`(운영 체크리스트).
+- 내용: 4.3-3~6 절차와 통과 기준.
+- 전환 시작 지표(D16, 리포트 명령이 DB에서 계산. PR 5 배포 시각 이후, 최근 7일):
+  - 호환 경로 비율 = `run IS NULL`인 `ScoreAttempt` 수 / 전체 `ScoreAttempt` 수 < X%.
+  - 거부 비율 = `rejected`인 `ScoreRun` 수 / 결정된 `ScoreRun` 수 < Y%.
+  - flagged 비율 = `flagged`인 `ScoreRun` 수 / 결정된 `ScoreRun` 수 < Z%.
+  - 분모(새 경로 결정 run)가 최소 표본(예: 200) 미만이면 판단하지 않고 기간을 늘린다. 0건이면 전환하지 않는다.
 - 롤백 절차: 4.4. 플래그별로 무엇이 노출되는지 체크리스트에 적는다.
-- 테스트: 기본값 on에서 무인증 제출 401, run 없는 제출 400, 플래그 조합 회귀.
+- 테스트: 기본값 on에서 무인증 401, run 없는 제출 400, 플래그 조합 회귀, 리포트 명령의 분자·분모와 표본 부족 처리.
 
 ### PR 9 (선택). 레거시 수동 이전 도구 (선행: D10)
 
-- 기본 결정은 "하지 않음". 채택 시: 관리자 액션, 감사 기록 모델, 원본 보존, 같은 레거시 Player에 대한 동시 이전 방지(조건부 UPDATE).
+- 기본 결정은 "하지 않음". 채택 시: 관리자 액션, 감사 기록, 원본 보존, 동시 이전 방지(조건부 UPDATE), 대상 레거시 Player에 `legacy_modified=True`.
 
-### PR 10a (선택). Google 연결 백엔드 계약 (선행: D3, D4, D6, D14, D15, 6.3)
+### PR 10a·10b (선택). Google 연결
 
-- 파일: `backend/players/{models,views,tests}.py`, `backend/accounts/views.py`(필요 시).
-- 내용: 6.3 계약 구현. 테스트: 동시 연결, 다른 계정에 연결된 Player 연결 시도 거부, CSRF 없는 요청 거부, 세션만 있고 자격 증명 없음/자격 증명만 있고 세션 없음 거부, 두 기기, 기기별 폐기, ban 승계, 해제.
-
-### PR 10b (선택). Google 연결 프론트
-
-- 설정 화면의 연결/해제/복구 흐름, 이벤트 가입 흐름과의 관계(D15).
+- 기본 전환 범위 밖. 6.3의 열린 결정을 오너가 확정한 뒤 별도 설계 보강과 함께 착수한다. 10a는 백엔드 계약, 10b는 브라우저 흐름(연결 실패·취소·로그아웃·진행 중 run 처리 포함, 브라우저 테스트가 완료 조건).
 
 ### PR 11 이후 (공통 엔진 의존). 재생 검증
 
@@ -471,7 +531,7 @@ D3의 추천은 **쿠키**다.
 
 | 위험 | 영향 | 완화 |
 |---|---|---|
-| 저장소·쿠키 삭제로 기록을 잃음 | 사용자 불만 | 안내 문구, Google 연결(PR 10)로 복구 |
+| 저장소·쿠키 삭제로 기록을 잃음 | 사용자 불만 | 안내 문구, Google 연결(선택, PR 10a·10b)로 복구 |
 | 다계정 도배 | 랭킹 품질 | 역할별 속도 제한, ban, flagged 검토 |
 | 공유 IP에서 정상 사용자가 제한됨 | 참여 저하 | 낮은 제한값, 429 안내, 지표 관찰 |
 | 상한 오탐 | 정상 고득점 누락 | 거부 대신 flagged + 검토 |
@@ -484,42 +544,42 @@ D3의 추천은 **쿠키**다.
 
 ### 6.2 결정 항목
 
-| ID | 질문 | 선택지 | 추천 (2차) |
-|---|---|---|---|
-| D1 | 식별 방식 | A/B/C/D | **D**: Player 단위, B 먼저, 연결은 후속 |
-| D2 | 닉네임 정책 | 강제 안 함 + 조건부 태그 / 강제 안 함 + 상시 태그 / 정규화 유니크 | **상시 고정 태그** + 2.2 이름 규칙 (변경) |
-| D3 | 자격 증명 전달 | `Secure; HttpOnly` 쿠키 + CSRF / 헤더 + localStorage | **쿠키 + CSRF**, 기기별 자격 증명·미사용 만료·강제 폐기 (변경). 프리뷰 도메인 처리 방법도 함께 결정 |
-| D4 | Google 연결 시 기존 Player | 기존 유지 / 최고점 병합 / 전체 병합 | **기존 대표 Player 유지, 병합 없음** (변경) |
-| D5 | Player 위치 | 새 앱 / `scores` 안 | **새 앱 `players`** |
-| D6 | 이벤트·일반 닉네임 | 통합 / 분리 | **분리**. 첫 연결 시 이벤트 닉네임은 요구하지 않음(이벤트 참여 시에만 기존 가입 흐름) |
-| D7 | 재생 검증 도입 후 미검증·레거시 | 제외 / 구분 표시 | 그때 결정. 도입일, 구버전 지원 기간, 레거시·미검증 노출 범위를 함께 정함. 잠정: 별도 "검증됨" 랭킹 탭 |
-| D8 | 랭킹 표시 이름 | 현재 이름 / 제출 당시 | **현재 이름**. 변경은 하루 1회 제한, 이력 보존, 신고 시 관리자에게 제출 당시 스냅샷 표시 (보강) |
-| D9 | 레거시 노출 | 계속 / 숨김 | **계속 노출 + "이전 기록" 표시**. 원래 시각 유지로 1년 뒤 자연 소멸 (보강) |
-| D10 | 레거시 회수 | 자동 / 수동 / 없음 | **없음(기본)**. 독립 증거가 있을 때만 감사 기록이 남는 수동 이전 허용 여부를 오너가 선택 (변경) |
-| D11 | 상한 위반 | 거부 / flagged | **flagged**. 사유 코드·근거 보존, 검토 기한(예: 14일, 넘으면 자동 거부), 승인 시 원래 시각 유지·최고점 재계산, 조건부 UPDATE로 동시 처리 방지 (보강) |
-| D12 | 로그 누락·오프라인 | flagged / 거부 / 로컬 보관 후 재전송 | **누락은 flagged, 오프라인 보관·재전송은 하지 않음** (신규) |
-| D13 | 데이터 보존 | | **IP는 캐시 TTL로만**, flagged·rejected run 근거는 180일, 레거시 원본 무기한 (신규) |
-| D14 | 계정 삭제 시 | 기록 삭제 / 익명화 보존 | **연결 해제 후 Player 익명화(표시 이름 → `Player #tag`), 기록 보존** (신규) |
-| D15 | 일반 전용 Google 연결이 이벤트 닉네임을 예약하는가 | 예약 / 미예약 | **미예약**. 이벤트 참여 시 기존 가입 흐름으로 정함 (신규) |
-| D16 | 전환 지표 X/Y/Z (PR 8) | | 오너가 수치 확정 (신규) |
+| ID | 질문 | 선택지 | 추천 (3차) | 담당 PR |
+|---|---|---|---|---|
+| D1 | 식별 방식 | A/B/C/D | **D**: Player 단위, B 먼저, 연결은 후속 | 2 |
+| D2 | 닉네임 정책 | 조건부 태그 / 상시 태그 / 정규화 유니크 | **상시 고정 태그** + 2.2 이름 규칙. 기본 이름 `Player`(태그는 한 번만 표시) | 2 |
+| D3 | 자격 증명 전달 | 쿠키 + CSRF / 헤더 + localStorage | **HttpOnly 쿠키 + CSRF 토큰 엔드포인트**(2.4). 대안으로 같은 출처 프록시. Vercel 프리뷰는 제출 끔 | 2 |
+| D4 | Google 연결 시 기존 Player | 유지 / 병합 | **병합 없음** (PR 10a 착수 시 6.3과 함께 확정) | 10a |
+| D5 | Player 위치 | 새 앱 / `scores` 안 | **새 앱 `players`** | 2 |
+| D6 | 이벤트·일반 닉네임 | 통합 / 분리 | **분리** (연결 시 세부는 6.3 열린 결정) | 10a |
+| D7 | 재생 검증 도입 후 미검증·레거시 | 제외 / 구분 표시 | 그때 결정. 잠정: 별도 "검증됨" 탭 | 11+ |
+| D8 | 랭킹 표시 이름 | 현재 / 제출 당시 | **현재 이름**, 하루 1회 변경, 이력 보존, 신고 시 스냅샷 표시 | 2, 7 |
+| D9 | 레거시 노출 | 계속 / 숨김 | **계속 + "이전 기록" 표시**, 원래 시각 유지 | 7 |
+| D10 | 레거시 회수 | 자동 / 수동 / 없음 | **없음(기본)**. 수동 이전은 오너 선택 | 9 |
+| D11 | 상한 위반 | 거부 / flagged | **flagged**. 사유 코드·`evidence` 보존, 14일 미검토 시 관리 명령이 자동 거부, 승인 시 원래 시각 유지·최고점 재계산 | 3b |
+| D12 | 로그 누락·오프라인 | flagged / 거부 / 로컬 보관 | **누락은 attempt `flagged` + `PlayLog` 행 없음**. 오프라인 보관 없음 | 4, 5 |
+| D13 | 데이터 보존 | | **IP: 스로틀 창 길이의 캐시 TTL만**. `ScoreRun.evidence`: 결정 후 180일 뒤 관리 명령이 비움(사유 코드는 유지). 공개 태그: Player 삭제 전까지 유지·재사용 안 함. 레거시 원본: 무기한 | 2, 3b |
+| D14 | 계정 삭제 시 | | 6.3 열린 결정 | 10a |
+| D15 | 일반 전용 연결이 이벤트 닉네임을 예약하는가 | | 6.3 열린 결정 | 10a |
+| D16 | 전환 지표 X/Y/Z와 최소 표본 | | 오너가 수치 확정(정의는 PR 8) | 8 |
 
-### 6.3 Google 연결 권한 계약 (PR 10a 선행)
+### 6.3 Google 연결: PR 10a 착수 전 확정할 열린 결정
 
-- **계정당 대표 Player 1개**: `Player.user`에 부분 유니크 제약(`user IS NOT NULL`).
-- **두 자격을 독립적으로 검증**: 연결 요청은 (1) 유효한 Player 자격 증명 쿠키와 (2) 로그인된 Django 세션(Google로 로그인한 `User`)을 둘 다 요구하고, CSRF 검사를 거친다. 둘 중 하나라도 없으면 거부한다.
-- 현재 첫 Google 로그인은 이벤트 닉네임 가입을 끝내야 세션이 생긴다. 일반 연결만 원하는 사용자를 위해 닉네임 없이 `User`를 만드는 별도 가입 경로가 필요한지 결정한다(D15). 그 경로를 만들면 `GoogleAccount.event_nickname` NOT NULL 제약과 충돌하므로 모델 조정이 필요하다.
-- **연결(link)**, 한 트랜잭션:
-  - Player가 이미 다른 `User`에 연결돼 있으면 거부(덮어쓰기 금지).
-  - `User`에 대표 Player가 없으면 이 Player를 대표로 지정.
-  - 있으면 이 기기에 대표 Player의 새 `PlayerCredential`을 발급(복구). 현재 기기의 원래 Player는 그대로 남고, 진행 중 run은 원래 Player 소유로 끝난다.
-- **해제(unlink)**: `Player.user=null`. 자격 증명은 유지.
-- **기기별 폐기**: 계정 화면에서 대표 Player의 자격 증명 목록을 보고 개별 폐기.
-- **ban 승계**: ban된 Player는 연결·복구 불가. 계정에 연결된 대표 Player가 ban되면 그 계정으로 새 대표를 지정할 수 없다.
-- **감사 기록**: 연결·해제·복구·폐기 이벤트를 `PlayerAccountEvent`(player, user, action, at)로 남긴다.
-- **탈취 대응**: 사용자가 계정으로 로그인해 대표 Player의 모든 자격 증명을 폐기하고 현재 기기에만 새로 발급받을 수 있다.
-- 병합은 기본적으로 하지 않는다. 나중에 병합을 도입한다면 `Score` 최고점 복사만으로는 기간 랭킹(`ScoreAttempt` 기반)이 바뀌지 않으므로, 시도를 옮기되 원래 시각·판정·출처를 유지하고 중복 이전을 막는 규칙이 필요하다.
+**왜 기본 전환에서 빼는가.** 연결은 정상 랭킹 전환(PR 1~8)의 선행 조건이 아니다. 그리고 확정하려면 계정 쪽 변경이 필요하다. 현재 OAuth는 첫 로그인에서 이벤트 닉네임 가입을 끝내야 `User`·세션이 생기고(`backend/accounts/views.py`), `GoogleAccount.event_nickname`은 NOT NULL이다. 일반 전용 연결을 열면 이 모델과 가입 흐름, 이벤트 최초 닉네임 부여 상태를 다시 설계해야 한다. 그래서 이 문서는 아래를 **결정이 아닌 PR 10a의 선행 조건**으로 남긴다.
 
----
+정해진 원칙(2차에서 유지):
+
+- 계정당 대표 Player 1개(`Player.user` 부분 유니크), 기록 병합 없음(D4), 연결·해제·복구·폐기 감사 기록.
+
+확정해야 할 항목:
+
+1. **교차 계정 동시 연결.** 같은 익명 Player를 두 계정이 동시에 연결하면 마지막 저장이 앞선 결정을 덮을 수 있다. 후보: 조건부 UPDATE `Player.objects.filter(id=p, user__isnull=True).update(user=u)`의 영향 행 수로 승패 판정 + 계정 쪽 부분 유니크 충돌(`IntegrityError`)은 409. 테스트: 두 계정 동시 연결, 한 계정 두 Player 동시 연결.
+2. **작업별 요건.** link·unlink·복구(대표 Player 자격 발급)·기기별 폐기 각각에 대해 Google 세션, Player 자격 증명, 소유권(대표 Player의 `user`가 세션 사용자), CSRF 중 무엇이 필요한지 표로 확정.
+3. **단일 쿠키와 진행 중 run.** 기기에는 `als_player` 쿠키가 하나뿐이라, 복구로 대표 Player 자격으로 바꾸면 원래 Player의 진행 중 run을 제출할 수 없다. 후보: 진행 중 run이 끝날 때까지 복구를 막거나, 사용자 확인 후 run을 명시적으로 버린다.
+4. **일반 전용 가입과 이벤트 닉네임.** 닉네임 없이 `User`를 만드는 경로를 열지, 연 뒤 이벤트 첫 참여 때 닉네임을 어떻게 받을지(`event_nickname` nullable 전환 또는 별도 상태). D15(예약 여부)도 여기서 정한다.
+5. **계정 삭제(D14).** 연결 해제 후 Player 익명화(`display_name="Player"`)와 기록 보존을 유지하려면 그 Player의 **모든 자격 증명도 폐기**해야 한다(남은 기기가 익명화된 Player로 계속 쓰지 않도록).
+6. **ban 승계와 탈취 대응.** ban된 Player의 연결·복구 금지, 계정 로그인으로 모든 자격 증명을 폐기하고 현재 기기에만 새로 발급하는 흐름.
+7. **PR 10b 완료 조건.** 연결 실패·취소·로그아웃·진행 중 run 처리의 브라우저 테스트.
 
 ## 7. 열린 질문 (공통 엔진 설계와 겹치는 부분)
 
