@@ -1,4 +1,4 @@
-function integer(random, min, max) {
+export function integer(random, min, max) {
   const lower = Math.ceil(min);
   return lower + Math.floor(random() * (Math.floor(max) - lower + 1));
 }

@@ -159,5 +159,10 @@
     "initialRandomState": -889275714
   },
   "hash": "db2882bd78139212b46459a85b93180a9a66df0d4a73ecb54af1e0c8e0bb7b6c",
-  "traceHash": "2de875b77c0b403ee7f4ff2ba75cad1dec4f6064a7b2adb1c7778a5900472550"
+  "traceHash": "2de875b77c0b403ee7f4ff2ba75cad1dec4f6064a7b2adb1c7778a5900472550",
+  "s4b": {
+    "seed": "s1-long-rng",
+    "hash": "138c9eb60e3dde0b4508229e118d75a74c6c479b7307ec0d5242aa81355cfc40",
+    "traceHash": "4201061d4a2d699ba16ed82e97cdeb393441f769e857fb53272461ebe93e3f5e"
+  }
 }

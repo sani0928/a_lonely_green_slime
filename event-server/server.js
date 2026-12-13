@@ -33,9 +33,10 @@ const stateSaveMs = 1000;
 const reconnectMs = 30_000;
 const maxPlayMs = BALANCE.modes.event.maxSeconds * 1000;
 const allowedOrigin = process.env.EVENT_ALLOWED_ORIGIN || "";
-// A v1 pin prevents upgrades. Runs already on v3 retain their shooter schedule.
+// Each writer requires the previous format to be enabled. Newer runs retain their format.
 const checkpointVersion = (process.env.EVENT_CHECKPOINT_WRITE_V2 ?? "1") !== "1" ? 1
-  : process.env.EVENT_CHECKPOINT_WRITE_V3 === "1" ? 3 : 2;
+  : process.env.EVENT_CHECKPOINT_WRITE_V3 !== "1" ? 2
+  : process.env.EVENT_CHECKPOINT_WRITE_V4 === "1" ? 4 : 3;
 
 if (!redisUrl || !finalizeUrl || !internalSecret) throw new Error("EVENT_REDIS_URL, EVENT_FINALIZE_URL, and EVENT_INTERNAL_SECRET are required.");
 

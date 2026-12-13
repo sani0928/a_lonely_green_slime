@@ -8,7 +8,7 @@ const compress = promisify(gzip);
 const decompress = promisify(gunzip);
 
 export async function persistGame(redis, game, version = 2) {
-  if (game.core.engineVersion === 2) version = 3;
+  if (game.core.engineVersion >= 2) version = game.core.engineVersion + 1;
   const revision = ++game.checkpointRevision;
   const checkpoint = {
     seed: game.core.seed,

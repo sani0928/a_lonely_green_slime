@@ -12,8 +12,8 @@ export function decodeInput(mask) {
 
 // The server stringifies this projection synchronously before handing bytes to gzip.
 export function checkpoint(sim, version) {
-  if (![1, 2, 3].includes(version)) throw new Error(`Unsupported event checkpoint version: ${version}`);
-  if ((version === 3) !== (sim.engineVersion === 2)) throw new Error("Cannot discard or invent shooter schedule");
+  if (![1, 2, 3, 4].includes(version)) throw new Error(`Unsupported event checkpoint version: ${version}`);
+  if (Math.max(1, version - 1) !== sim.engineVersion) throw new Error("Cannot discard or invent checkpoint fields");
   return {
     version,
     elapsed: sim.elapsed,
@@ -26,7 +26,7 @@ export function checkpoint(sim, version) {
       inputMask: inputMask(sim.input),
       engineVersion: sim.engineVersion,
       balanceHash: sim.balanceHash,
-      ...(version === 3 ? { nextShooterSpawnTick: sim.nextShooterSpawnTick } : {}),
+      ...(version >= 3 ? { nextShooterSpawnTick: sim.nextShooterSpawnTick } : {}),
     }),
     enemies: sim.enemies,
     enemyProjectiles: sim.enemyProjectiles,
@@ -62,10 +62,14 @@ function hasNumbers(value, fields) {
     fields.every(field => Number.isFinite(value[field]));
 }
 
-function hasEnemyState(enemy, elapsed) {
+function hasEnemyState(enemy, state) {
   if (typeof enemy.enemyType !== "string" || !enemy.enemyType || typeof enemy.aggro !== "boolean" ||
-      !hasNumbers(enemy, ["hp", "maxHp", "speed", "scoreValue", "knockbackUntil"])) return false;
-  if (enemy.knockbackUntil > elapsed && !hasNumbers(enemy, ["knockbackX", "knockbackY"])) return false;
+      !hasNumbers(enemy, ["hp", "maxHp", "speed", "scoreValue"])) return false;
+  if (state.version === 4) {
+    if (!Number.isSafeInteger(enemy.knockbackUntilTick) || enemy.knockbackUntilTick < 0) return false;
+  } else if (!Number.isFinite(enemy.knockbackUntil)) return false;
+  const pushed = state.version === 4 ? enemy.knockbackUntilTick > state.tick : enemy.knockbackUntil > state.elapsed;
+  if (pushed && !hasNumbers(enemy, ["knockbackX", "knockbackY"])) return false;
 
   // moveEnemies would otherwise draw a new roam angle or fire a shot early.
   // The fields belonging to the other behavior are null on newly spawned enemies.
@@ -79,7 +83,8 @@ const entityChecks = {
   enemyProjectiles: shot => hasNumbers(shot, ["vx", "vy", "expiresAt", "sourceEnemyId"]),
   cellProjectiles: shot => typeof shot.homing === "boolean" && typeof shot.returning === "boolean" &&
     (shot.targetId === null || Number.isSafeInteger(shot.targetId)) && Number.isSafeInteger(shot.chainCount),
-  coins: coin => Number.isFinite(coin.value),
+  coins: (coin, state) => Number.isFinite(coin.value) && (state.version < 4 ||
+    (Number.isSafeInteger(coin.spawnTick) && coin.spawnTick >= 0 && coin.spawnTick <= state.tick)),
   items: item => typeof item.kind === "string",
 };
 
@@ -102,14 +107,14 @@ function validateV2State(state) {
   }
   for (const [key, check] of Object.entries(entityChecks)) {
     if (!Array.isArray(state[key]) || !state[key].every(entity =>
-      hasNumbers(entity, ["id", "x", "y"]) && check(entity, state.elapsed))) {
+      hasNumbers(entity, ["id", "x", "y"]) && check(entity, state))) {
       throw new Error(`Invalid event checkpoint ${key}`);
     }
   }
 }
 
 export function readCheckpoint(saved, currentHash, target = ENGINE_VERSION, tickHz = TICK_HZ) {
-  if (![1, 2, 3].includes(saved.version)) throw new Error(`Unsupported event checkpoint version: ${saved.version}`);
+  if (![1, 2, 3, 4].includes(saved.version)) throw new Error(`Unsupported event checkpoint version: ${saved.version}`);
   if (!Number.isFinite(saved.randomState) || !Number.isFinite(saved.spawnAccumulator) || saved.spawnAccumulator < 0 ||
       !Number.isSafeInteger(saved.nextEnemyId) || saved.nextEnemyId < 1 ||
       !Number.isSafeInteger(saved.nextEntityId) || saved.nextEntityId < 1 ||
@@ -117,7 +122,7 @@ export function readCheckpoint(saved, currentHash, target = ENGINE_VERSION, tick
     throw new Error("Invalid event checkpoint counters or random state");
   }
   if (saved.version >= 2) validateV2State(saved);
-  if (saved.version === 3) {
+  if (saved.version >= 3) {
     if (saved.elapsed !== saved.tick / tickHz || (saved.nextShooterSpawnTick !== null &&
         (!Number.isSafeInteger(saved.nextShooterSpawnTick) || saved.nextShooterSpawnTick < 0))) {
       throw new Error("Invalid event checkpoint clock or shooter schedule");
@@ -129,7 +134,7 @@ export function readCheckpoint(saved, currentHash, target = ENGINE_VERSION, tick
       state.randomState !== (state.randomState | 0)) {
     throw new Error("Invalid event checkpoint tick, input or random state");
   }
-  if (state.engineVersion !== (saved.version === 3 ? 2 : 1)) {
+  if (state.engineVersion !== Math.max(1, saved.version - 1)) {
     throw new Error("Incompatible event checkpoint engine and format");
   }
   return { state, transition: checkCompatibility(state, currentHash, target) };

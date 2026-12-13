@@ -94,5 +94,10 @@
     "commands": []
   },
   "hash": "ba9a0d67e29a9163c3910265f28863a43c30a4d46239b8f2cb2a8762b4c40d1b",
-  "traceHash": "24a6fa0997c87d9577667e90810789eb7a100045dc02ca44ef64715c793256dc"
+  "traceHash": "24a6fa0997c87d9577667e90810789eb7a100045dc02ca44ef64715c793256dc",
+  "s4b": {
+    "seed": "s4a-grid",
+    "hash": "db37abbd8b7187e66240cbd2ca7a0b3bb161885dce387c2180e42d90e251da5d",
+    "traceHash": "1c1a967ce05ac90e1dd5f45de1781705be38f2d36ee1d02e1a82944555d4dd80"
+  }
 }
