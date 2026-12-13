@@ -38,7 +38,9 @@ jobs:
           docker run -d --name slime-frontend -p 127.0.0.1:8080:8080 \
             -e PORT=8080 -e RAILWAY_ENVIRONMENT_NAME=develop slime-frontend:ci
           trap 'docker rm -f slime-frontend >/dev/null' EXIT
-          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8080/health
+          # Docker can reset a forwarded connection before Caddy starts listening (curl 56).
+          trap 'docker logs slime-frontend' ERR
+          curl -fsS --retry 8 --retry-all-errors --retry-delay 1 --max-time 3 --retry-max-time 20 http://127.0.0.1:8080/health
           node frontend/smoke.mjs http://127.0.0.1:8080
 
   event-server:
