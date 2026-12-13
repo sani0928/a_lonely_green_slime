@@ -32,8 +32,8 @@ const stateSaveMs = 1000;
 const reconnectMs = 30_000;
 const maxPlayMs = BALANCE.modes.event.maxSeconds * 1000;
 const allowedOrigin = process.env.EVENT_ALLOWED_ORIGIN || "";
-// S3a reads both versions. Keep the previous release's writer by default.
-const checkpointVersion = process.env.EVENT_CHECKPOINT_WRITE_V2 === "1" ? 2 : 1;
+// S3b defaults to v2. Explicitly pin to 0 while a deployment still needs v1.
+const checkpointVersion = (process.env.EVENT_CHECKPOINT_WRITE_V2 ?? "1") === "1" ? 2 : 1;
 
 if (!redisUrl || !finalizeUrl || !internalSecret) throw new Error("EVENT_REDIS_URL, EVENT_FINALIZE_URL, and EVENT_INTERNAL_SECRET are required.");
 
@@ -125,7 +125,7 @@ async function restoreGame(ticket, recovering = false) {
   }
   const receipt = await results.receipt(runId);
   if (receipt) return { finalMessage: receipt };
-  const loaded = await restoreCheckpoint(redis, results, ticket, recovering);
+  const loaded = await restoreCheckpoint(redis, results, ticket, recovering, { writeVersion: checkpointVersion });
   if (!loaded || loaded.finalMessage) return loaded;
   const { restored, core } = loaded;
   if (!restored && ticket.started_at_ms && Date.now() >= ticket.started_at_ms + maxPlayMs) return null;
