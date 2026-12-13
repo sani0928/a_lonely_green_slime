@@ -52,13 +52,14 @@ test("the first rounded legacy addition changes the output", () => {
   const random = createSeededRandom("seed", LAST_EXACT_STATE + 1);
 
   assert.equal(legacy(), 0);
+  assert.equal(legacy.getState(), 2 ** 53);
   assert.equal(random(), 1.4668330550193787e-8);
 });
 
 test("a legacy state above 2^53 restores and stays int32 for millions of draws", () => {
   const savedState = 2 ** 53 + 0xcafebabe;
   const random = createSeededRandom("seed", savedState);
-  assert.equal(random.getState(), savedState | 0);
+  assert.equal(random.getState(), -889275714);
 
   for (let draw = 0; draw < 3_000_000; draw += 1) {
     random();

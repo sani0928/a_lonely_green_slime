@@ -1,0 +1,142 @@
+import assert from "node:assert/strict";
+
+import { EventGameCore } from "../../event-server/game-core.js";
+import { hashCanonicalV1 } from "./canonical.js";
+
+const INTERNAL_REASONS = ["dead", "core_cap"];
+const EXTERNAL_REASONS = ["wallclock", "reconnect_expired", "second_disconnect", "abandoned"];
+const EVENT_MAX_SECONDS = 3600;
+
+function decodeInput(mask) {
+  return {
+    up: (mask & 1) !== 0,
+    down: (mask & 2) !== 0,
+    left: (mask & 4) !== 0,
+    right: (mask & 8) !== 0,
+  };
+}
+
+function finishExternally(core, reason) {
+  assert.equal(core.finished, false, `Core finished before external termination (${reason})`);
+  if (reason === "wallclock") core.finished = true;
+}
+
+export function replayEvent(record, { stopAt, checkpointAt, onStep } = {}) {
+  const { start, seed, inputs, commands, endStepTick, endReason } = record;
+  assert.equal(record.format, 1);
+  assert.equal(record.mode, "event");
+  assert.equal(record.engineVersion, 1);
+  assert.equal(record.balanceHash, "legacy-v1");
+  assert.ok(start.kind === "fresh" || (start.kind === "checkpoint" && start.checkpoint), "Invalid replay start");
+
+  const finalStep = stopAt === undefined ? endStepTick : stopAt;
+  assert.ok(Number.isSafeInteger(finalStep) && finalStep >= 0, "Invalid replay stop step");
+  // A golden may replay a prefix via the harness-only stopAt marker. Only
+  // these unfinished records may omit both endStepTick and endReason.
+  if (endStepTick !== undefined || endReason !== undefined) {
+    assert.ok(Number.isSafeInteger(endStepTick) && endStepTick >= finalStep, "Invalid replay end step");
+    assert.ok([...INTERNAL_REASONS, ...EXTERNAL_REASONS].includes(endReason), "Invalid replay end reason");
+  }
+  if (checkpointAt !== undefined) {
+    assert.ok(Number.isSafeInteger(checkpointAt) && checkpointAt > 0 && checkpointAt < finalStep,
+      "Checkpoint round trip must be between the start and final steps");
+  }
+
+  const lastRecordedStep = endStepTick ?? Infinity;
+  let previousInputStep = 0;
+  for (const [step, mask] of inputs) {
+    assert.ok(Number.isSafeInteger(step) && step > previousInputStep && step <= lastRecordedStep,
+      `Invalid input step ${step}`);
+    assert.ok(Number.isInteger(mask) && mask >= 0 && mask <= 15, `Invalid input mask ${mask}`);
+    previousInputStep = step;
+  }
+  const commandSequences = new Set();
+  for (const [atStep, seq, command] of commands) {
+    assert.ok(Number.isSafeInteger(atStep) && atStep >= 0 && atStep <= lastRecordedStep,
+      `Invalid command boundary ${atStep}`);
+    assert.ok(Number.isSafeInteger(seq) && seq >= 0 && !commandSequences.has(seq), `Invalid command sequence ${seq}`);
+    assert.equal(command.type, "choose");
+    assert.equal(typeof command.choice, "string");
+    commandSequences.add(seq);
+  }
+
+  let core = new EventGameCore(seed, start.kind === "checkpoint" ? start.checkpoint : null);
+  const initialRandomState = core.random.getState();
+  const scheduled = [...commands].sort(([aStep, aSeq], [bStep, bSeq]) => aStep - bStep || aSeq - bSeq);
+  const commandResults = [];
+  let inputIndex = 0;
+  let commandIndex = 0;
+  let restoredAt = null;
+
+  // v1 checkpoints have no replay clock or choice ID. The fixture starts at
+  // boundary 0, and choose() applies the option to the current pending choice.
+  function applyCommands(atStep) {
+    while (scheduled[commandIndex]?.[0] === atStep) {
+      const [, seq, command] = scheduled[commandIndex++];
+      const pendingChoiceBefore = core.pendingChoice?.slice() ?? null;
+      const accepted = core.choose(command.choice);
+      commandResults.push({
+        atStep, seq, accepted, pendingChoiceBefore,
+        pendingChoice: core.pendingChoice?.slice() ?? null,
+        attack: core.player.attack,
+        attackUpgradeCount: core.attackUpgradeCount,
+        hp: core.player.hp,
+        activeCellCount: core.cells.activeCount,
+      });
+    }
+  }
+
+  onStep?.(core);
+  for (let step = 1; step <= finalStep; step += 1) {
+    assert.equal(core.finished, false, `Core finished at step ${step - 1} before target ${finalStep}`);
+    applyCommands(step - 1);
+    if (step - 1 === checkpointAt) {
+      const beforeRestore = core;
+      const checkpoint = JSON.parse(core.serializeCheckpoint());
+      core = new EventGameCore(seed, checkpoint);
+      assert.notEqual(core, beforeRestore, "Checkpoint restore must create a new core");
+      assert.deepEqual(JSON.parse(core.serializeCheckpoint()), checkpoint, "Raw checkpoint changed during restore");
+      restoredAt = step - 1;
+    }
+    if (inputs[inputIndex]?.[0] === step) core.setInput(decodeInput(inputs[inputIndex++][1]));
+    core.tick();
+    onStep?.(core);
+  }
+
+  // Capture the internal cause before final-boundary commands can change HP.
+  let internalReason = null;
+  if (core.finished) {
+    if (core.player.hp <= 0) internalReason = "dead";
+    else if (core.elapsed >= EVENT_MAX_SECONDS) internalReason = "core_cap";
+  }
+  applyCommands(finalStep);
+
+  if (stopAt === undefined) {
+    if (INTERNAL_REASONS.includes(endReason)) assert.equal(internalReason, endReason, "Internal replay end reason");
+    else finishExternally(core, endReason);
+  }
+
+  return { core, commandResults, initialRandomState, restoredAt };
+}
+
+export function replayGolden({ record, stopAt, checkpointAt, expect }) {
+  function verify({ core, commandResults, initialRandomState }) {
+    assert.equal(core.player.hp > 0, expect.survived, "Survived to target step");
+    assert.deepEqual(commandResults, expect.commands, "Commands applied at recorded boundaries");
+    if (expect.initialRandomState !== undefined) {
+      assert.equal(initialRandomState, expect.initialRandomState, "RNG state after v1 restore");
+    }
+    return hashCanonicalV1(core);
+  }
+
+  const uninterrupted = replayEvent(record, { stopAt });
+  const hash = verify(uninterrupted);
+  if (checkpointAt !== undefined) {
+    const restored = replayEvent(record, { stopAt, checkpointAt });
+    assert.equal(restored.restoredAt, checkpointAt, "Restored at the requested checkpoint boundary");
+    assert.equal(verify(restored), hash, "Canonical state after checkpoint round trip");
+    assert.deepEqual(JSON.parse(restored.core.serializeCheckpoint()), JSON.parse(uninterrupted.core.serializeCheckpoint()),
+      "Raw checkpoint after continuing the restored game");
+  }
+  return hash;
+}

@@ -1,0 +1,20 @@
+{
+  "record": {
+    "format": 1,
+    "mode": "event",
+    "seed": "s1-basic",
+    "engineVersion": 1,
+    "balanceHash": "legacy-v1",
+    "start": {
+      "kind": "fresh"
+    },
+    "inputs": [],
+    "commands": []
+  },
+  "stopAt": 600,
+  "expect": {
+    "survived": true,
+    "commands": []
+  },
+  "hash": "f2babccc2e340febb0a209c1581c33b99c0b433593b07dc4959e4494e621bdd9"
+}

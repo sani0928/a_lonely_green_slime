@@ -1,0 +1,137 @@
+{
+  "record": {
+    "format": 1,
+    "mode": "event",
+    "seed": "s1-mixed-combat",
+    "engineVersion": 1,
+    "balanceHash": "legacy-v1",
+    "start": {
+      "kind": "checkpoint",
+      "checkpoint": {
+        "version": 1,
+        "elapsed": 400,
+        "score": 0,
+        "kills": 598,
+        "player": {
+          "x": 1600,
+          "y": 1600,
+          "hp": 10,
+          "maxHp": 10,
+          "attack": 29,
+          "speed": 240,
+          "invincibleUntil": 0
+        },
+        "cells": {
+          "activeCount": 3,
+          "radius": 60,
+          "rotationSpeed": 1,
+          "angle": 0
+        },
+        "input": {
+          "up": false,
+          "down": false,
+          "left": false,
+          "right": false
+        },
+        "enemies": [
+          {
+            "id": 1,
+            "type": "enemy",
+            "enemyType": "runner",
+            "behavior": "monsters_behavior",
+            "x": 1662,
+            "y": 1603,
+            "hp": 1,
+            "maxHp": 23,
+            "scoreValue": 10,
+            "speed": 0,
+            "aggro": true,
+            "knockbackUntil": 400.15,
+            "knockbackX": 1,
+            "knockbackY": 0
+          },
+          {
+            "id": 2,
+            "type": "enemy",
+            "enemyType": "mite",
+            "behavior": "monsters_behavior",
+            "x": 1555,
+            "y": 1675,
+            "hp": 1,
+            "maxHp": 18,
+            "scoreValue": 8,
+            "speed": 2,
+            "aggro": true,
+            "knockbackUntil": 0
+          },
+          {
+            "id": 3,
+            "type": "enemy",
+            "enemyType": "shooter",
+            "behavior": "shooter_behavior",
+            "x": 1810,
+            "y": 1600,
+            "hp": 180,
+            "maxHp": 180,
+            "scoreValue": 50,
+            "speed": 62,
+            "nextShotAt": 400.1,
+            "preferredAngle": 0.5,
+            "roamAngle": null,
+            "aggro": false,
+            "baseAggroRadius": null,
+            "knockbackUntil": 0
+          }
+        ],
+        "enemyProjectiles": [],
+        "cellProjectiles": [],
+        "coins": [],
+        "items": [],
+        "nextEnemyId": 4,
+        "nextEntityId": 4,
+        "nextItemKillThreshold": 600,
+        "spawnAccumulator": 0,
+        "finished": false,
+        "pendingChoice": null,
+        "attackUpgradeCount": 4,
+        "randomState": -1741997050
+      }
+    },
+    "inputs": [],
+    "commands": []
+  },
+  "stopAt": 320,
+  "checkpointAt": 6,
+  "expect": {
+    "survived": true,
+    "commands": [],
+    "combat": {
+      "knockback": {
+        "id": 1,
+        "step": 1,
+        "x": 1669
+      },
+      "shooter": {
+        "id": 3,
+        "projectileId": 4,
+        "firedAtStep": 2,
+        "hitAtStep": 13,
+        "coinId": 49
+      },
+      "fragment": {
+        "id": 7,
+        "droppedAtStep": 3,
+        "nextKillThreshold": 654
+      },
+      "spawnedEnemyTypes": [
+        "brute",
+        "grunt",
+        "mite",
+        "runner",
+        "soldier",
+        "titan"
+      ]
+    }
+  },
+  "hash": "580bc559c7e395f26fc62e729335e7ce25d86679b2abe928fa1ef8c9b2981237"
+}
