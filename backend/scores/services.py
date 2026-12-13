@@ -1,6 +1,7 @@
 import json
 import re
 from dataclasses import dataclass
+from datetime import timedelta
 from hashlib import sha256
 from sys import float_info
 from uuid import UUID
@@ -22,6 +23,7 @@ from .validation import decision_evidence, decision_fields
 MAX_SUBMISSION_BYTES = 64 * 1024
 MAX_SCORE = 2**31 - 1
 CLIENT_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+FLAGGED_REVIEW_WINDOW = timedelta(days=14)
 
 
 class InvalidSubmission(ValueError):
@@ -178,7 +180,13 @@ def submit_score_run(run_id, player, submission) -> SubmissionResult:
 def review_flagged_run(run_id, *, approve, cutoff=None):
     """Only the first moderator (or expiry job) can change this run."""
     pending = ScoreRun.objects.filter(pk=run_id, status=ScoreRun.Status.FLAGGED)
-    if cutoff is not None:
+    # The deadline belongs in the same conditional UPDATE as the status check.
+    # At the boundary only the expiry job may decide, even if it runs late.
+    if cutoff is None:
+        pending = pending.filter(decided_at__gt=timezone.now() - FLAGGED_REVIEW_WINDOW)
+    else:
+        if approve:
+            raise ValueError("The expiry job can only reject flagged runs.")
         pending = pending.filter(decided_at__lte=cutoff)
     target = ScoreRun.Status.ACCEPTED if approve else ScoreRun.Status.REJECTED
     if not pending.update(status=target):

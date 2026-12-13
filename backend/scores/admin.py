@@ -1,4 +1,5 @@
 from django.contrib import admin
+from django.db import transaction
 
 from .models import Score, ScoreAttempt, ScoreRun
 from .services import review_flagged_run
@@ -54,9 +55,15 @@ class ScoreRunAdmin(admin.ModelAdmin):
         return request.user.has_perm("scores.change_scorerun")
 
     def _review(self, request, queryset, *, approve):
-        ids = list(queryset.filter(status=ScoreRun.Status.FLAGGED).values_list("pk", flat=True))
-        count = sum(review_flagged_run(pk, approve=approve) for pk in ids)
-        self.message_user(request, f"Reviewed {count} flagged runs.")
+        runs = queryset.filter(status=ScoreRun.Status.FLAGGED).select_related(None).only("id")
+        message = "Approved flagged run." if approve else "Rejected flagged run."
+        count = 0
+        for run in runs:
+            with transaction.atomic():
+                if review_flagged_run(run.pk, approve=approve):
+                    self.log_change(request, run, message)
+                    count += 1
+        self.message_user(request, f"Reviewed {count} flagged runs. Expired or already reviewed runs are skipped.")
 
     @admin.action(permissions=["review"], description="Approve selected flagged runs")
     def approve_flagged(self, request, queryset):

@@ -8,7 +8,9 @@ from threading import Barrier, Event
 from unittest.mock import patch
 from uuid import uuid4
 
+from django.contrib.admin.models import CHANGE, LogEntry
 from django.contrib.auth import get_user_model
+from django.contrib.contenttypes.models import ContentType
 from django.core.cache import caches
 from django.core.exceptions import ImproperlyConfigured
 from django.core.management import call_command
@@ -806,10 +808,62 @@ class ScoreRunApiTests(TestCase):
         self.assertEqual(ScoreAttempt.objects.get(run=run).status, "flagged")
         return run, body
 
-    def review_via_admin(self, run, action):
-        self.client.force_login(get_user_model().objects.create_superuser(username="reviewer"))
-        result = self.client.post("/admin/scores/scorerun/", {"action": action, "_selected_action": str(run.pk)})
+    def review_via_admin(self, run, action, *others):
+        reviewer = get_user_model().objects.create_superuser(username="reviewer")
+        self.client.force_login(reviewer)
+        result = self.client.post("/admin/scores/scorerun/", {
+            "action": action, "_selected_action": [str(item.pk) for item in (run, *others)]
+        })
         self.assertEqual(result.status_code, 302)
+        return reviewer
+
+    def test_manual_approval_deadline_includes_exactly_fourteen_days_in_expiry(self):
+        young, due, delayed = [self.make_flagged()[0] for _ in range(3)]
+        now = django_timezone.now()
+        cutoff = now - timedelta(days=14)
+        ScoreRun.objects.filter(pk=young.pk).update(decided_at=cutoff + timedelta(microseconds=1))
+        ScoreRun.objects.filter(pk=due.pk).update(decided_at=cutoff)
+        ScoreRun.objects.filter(pk=delayed.pk).update(decided_at=cutoff - timedelta(days=1))
+
+        with patch("django.utils.timezone.now", return_value=now):
+            reviewer = self.review_via_admin(young, "approve_flagged", due, delayed)
+            self.assertEqual(ScoreAttempt.objects.public().get().run_id, young.pk)
+            self.assertEqual(ScoreRun.objects.filter(status="flagged").count(), 2)
+            call_command("expire_flagged_runs", stdout=StringIO())
+
+        self.assertEqual(ScoreAttempt.objects.get().run_id, young.pk)
+        for run in (due, delayed):
+            run.refresh_from_db()
+            self.assertEqual(run.status, "rejected")
+            self.assertEqual(self.submit(run, score_submission(run.pk, 1000000)).json(), {
+                **run.receipt_body, "run_status": "rejected",
+            })
+        entry = LogEntry.objects.get()
+        self.assertEqual((entry.object_id, entry.user_id), (str(young.pk), reviewer.pk))
+        self.assertEqual(entry.change_message, "Approved flagged run.")
+
+    def test_delayed_review_cannot_change_best_before_expiry_job_runs(self):
+        run, _ = self.make_flagged()
+        ScoreRun.objects.update(decided_at=django_timezone.now() - timedelta(days=15))
+        self.assertFalse(review_flagged_run(run.pk, approve=True))
+        self.assertFalse(review_flagged_run(run.pk, approve=False))
+        self.assertFalse(Score.objects.exists())
+        self.assertFalse(ScoreAttempt.objects.public().exists())
+        call_command("expire_flagged_runs", stdout=StringIO())
+        run.refresh_from_db()
+        self.assertEqual(run.status, "rejected")
+        self.assertFalse(ScoreAttempt.objects.exists())
+        self.assertFalse(LogEntry.objects.exists())
+
+    def test_log_failure_rolls_back_the_review(self):
+        run, _ = self.make_flagged()
+        with patch("scores.admin.ScoreRunAdmin.log_change", side_effect=RuntimeError("log failed")):
+            with self.assertRaisesMessage(RuntimeError, "log failed"):
+                self.review_via_admin(run, "approve_flagged")
+        self.assertEqual(ScoreRun.objects.get().status, "flagged")
+        self.assertEqual(ScoreAttempt.objects.get().status, "flagged")
+        self.assertFalse(Score.objects.exists())
+        self.assertFalse(LogEntry.objects.exists())
 
     def test_approval_preserves_play_time_and_original_receipt(self):
         run, body = self.make_flagged()
@@ -853,7 +907,17 @@ class ScoreRunApiTests(TestCase):
         run, body = self.make_flagged()
         PlayLog.objects.create(player=self.player, score_run=run, anonymous_id="player:test", run_id="srun:test")
         self.assertEqual(self.client.get(SCORES_URL).json(), leaderboard)
-        self.review_via_admin(run, "reject_flagged")
+        before = django_timezone.now()
+        reviewer = self.review_via_admin(run, "reject_flagged")
+        entry = LogEntry.objects.get()
+        self.assertEqual(entry.action_flag, CHANGE)
+        self.assertEqual(entry.user_id, reviewer.pk)
+        self.assertEqual(entry.content_type, ContentType.objects.get_for_model(ScoreRun))
+        self.assertEqual(entry.object_id, str(run.pk))
+        self.assertEqual(entry.change_message, "Rejected flagged run.")
+        self.assertEqual(entry.object_repr, f"ScoreRun object ({run.pk})")
+        self.assertGreaterEqual(entry.action_time, before)
+        self.assertLessEqual(entry.action_time, django_timezone.now())
         self.assertFalse(review_flagged_run(run.pk, approve=True))
         self.assertFalse(PlayLog.objects.exists())
         self.assertFalse(ScoreAttempt.objects.filter(run=run).exists())
@@ -1108,29 +1172,68 @@ class ConcurrentScoreRunTests(TransactionTestCase):
         self.assertEqual(ScoreAttempt.objects.count(), 1)
         self.assertEqual(Score.objects.count(), 1)
 
+    def parallel_review(self, run, *, expire=False):
+        # Both actions must select the pending record before either writes.
+        barrier = Barrier(2, timeout=10)
+        reviewers = {}
+        actions = {}
+        for name in ("approve_flagged", "reject_flagged"):
+            reviewer = get_user_model().objects.create_superuser(username=name)
+            reviewers[name] = reviewer.pk
+            actions[name] = Client()
+            actions[name].force_login(reviewer)
+
+        def synchronize(execute, sql, params, many, context):
+            if sql.startswith('UPDATE "scores_scorerun" SET "status"'):
+                barrier.wait()
+            return execute(sql, params, many, context)
+
+        def review(name):
+            try:
+                with connection.execute_wrapper(synchronize):
+                    if name == "expire":
+                        call_command("expire_flagged_runs", stdout=StringIO())
+                    else:
+                        response = actions[name].post("/admin/scores/scorerun/", {
+                            "action": name, "_selected_action": str(run.pk)
+                        })
+                        self.assertEqual(response.status_code, 302)
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            names = ("approve_flagged", "expire" if expire else "reject_flagged")
+            list(executor.map(review, names, timeout=20))
+        return reviewers
+
     def test_two_reviewers_can_only_decide_a_flagged_run_once(self):
         run = create_run(self.credential)
         first, replay = self.parallel_submit([(run, 1000000), (run, 1000000)])
         self.assertEqual(first, replay)
         self.assertEqual(first[1]["run_status"], "flagged")
-        barrier = Barrier(2, timeout=10)
-
-        def review(approve):
-            try:
-                connection.ensure_connection()
-                barrier.wait()
-                return review_flagged_run(run.pk, approve=approve)
-            finally:
-                connection.close()
-
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            approved, rejected = executor.map(review, (True, False), timeout=20)
-        self.assertNotEqual(approved, rejected)
+        reviewers = self.parallel_review(run)
         run.refresh_from_db()
-        self.assertEqual(run.status, "accepted" if approved else "rejected")
+        self.assertIn(run.status, ("accepted", "rejected"))
+        approved = run.status == "accepted"
+        winner = "approve_flagged" if approved else "reject_flagged"
+        log = LogEntry.objects.get()
+        self.assertEqual(log.user_id, reviewers[winner])
+        self.assertEqual(log.change_message, "Approved flagged run." if approved else "Rejected flagged run.")
         self.assertEqual(run.receipt_body, first[1])
         self.assertEqual(ScoreAttempt.objects.public().count(), int(approved))
         self.assertEqual(Score.objects.count(), int(approved))
+
+    def test_expiry_beats_concurrent_late_approval_without_admin_log(self):
+        run = create_run(self.credential)
+        first, _ = self.parallel_submit([(run, 1000000), (run, 1000000)])
+        ScoreRun.objects.filter(pk=run.pk).update(decided_at=django_timezone.now() - timedelta(days=15))
+        self.parallel_review(run, expire=True)
+        run.refresh_from_db()
+        self.assertEqual(run.status, "rejected")
+        self.assertEqual((run.receipt_status, run.receipt_body), first)
+        self.assertFalse(ScoreAttempt.objects.exists())
+        self.assertFalse(Score.objects.exists())
+        self.assertFalse(LogEntry.objects.exists())
 
     def test_parallel_expired_run_returns_same_committed_rejection(self):
         run = create_run(self.credential, expired=True)

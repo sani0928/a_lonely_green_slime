@@ -4,7 +4,7 @@ from django.core.management.base import BaseCommand
 from django.utils import timezone
 
 from scores.models import ScoreRun
-from scores.services import review_flagged_run
+from scores.services import FLAGGED_REVIEW_WINDOW, review_flagged_run
 
 
 class Command(BaseCommand):
@@ -12,7 +12,7 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         now = timezone.now()
-        cutoff = now - timedelta(days=14)
+        cutoff = now - FLAGGED_REVIEW_WINDOW
         pending = ScoreRun.objects.filter(status=ScoreRun.Status.FLAGGED, decided_at__lte=cutoff)
         expired = 0
         while ids := list(pending.values_list("pk", flat=True)[:250]):
