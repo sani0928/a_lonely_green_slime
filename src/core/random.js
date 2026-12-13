@@ -1,8 +1,8 @@
 /** Deterministic random stream for server-issued event seeds. */
 export function createSeededRandom(seed, savedState) {
-  let state = 2166136261;
+  let state = 2166136261 | 0;
   if (Number.isFinite(savedState)) {
-    state = savedState;
+    state = savedState | 0;
   } else {
     for (const char of String(seed ?? "")) {
       state ^= char.charCodeAt(0);
@@ -10,7 +10,7 @@ export function createSeededRandom(seed, savedState) {
     }
   }
   const next = () => {
-    state += 0x6d2b79f5;
+    state = (state + 0x6d2b79f5) | 0;
     let value = state;
     value = Math.imul(value ^ (value >>> 15), value | 1);
     value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
