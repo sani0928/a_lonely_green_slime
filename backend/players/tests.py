@@ -8,11 +8,12 @@ from uuid import uuid4
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.cache import caches
+from django.core.checks import run_checks
 from django.core.management import call_command
 from django.test import Client, TestCase, override_settings
 
 from accounts.models import GoogleAccount
-from scores.models import ScoreAttempt
+from scores.models import ScoreAttempt, ScoreRun
 
 from .authentication import CREDENTIAL_COOKIE
 from .models import Player, PlayerCredential, PlayerNameChange
@@ -191,6 +192,19 @@ class PlayerApiTests(TestCase):
         self.browser.cookies[CREDENTIAL_COOKIE] = f"{other.pk}.{secret}"
         self.assertEqual(self.get_me().json(), issued.json())
 
+    def test_revoke_at_renewal_boundary_keeps_cookie_deleted(self):
+        with patch("django.utils.timezone.now", return_value=NOW):
+            self.create()
+        original_expiry = PlayerCredential.objects.get().expires_at
+
+        with patch("django.utils.timezone.now", return_value=NOW + timedelta(days=1)):
+            response = self.unsafe(self.browser.delete, REVOKE_URL)
+
+        self.assertEqual(response.status_code, 204)
+        self.assertEqual(response.cookies[CREDENTIAL_COOKIE]["max-age"], 0)
+        self.assertEqual(response.cookies[CREDENTIAL_COOKIE].value, "")
+        self.assertEqual(PlayerCredential.objects.get().expires_at, original_expiry)
+
     @override_settings(STATICFILES_STORAGE="django.contrib.staticfiles.storage.StaticFilesStorage")
     def test_admin_can_force_revoke_without_access_to_the_secret_hash(self):
         self.create()
@@ -293,6 +307,24 @@ class PlayerApiTests(TestCase):
             with self.subTest(name=value):
                 self.assertEqual(self.create(display_name=value).status_code, 201)
 
+    def test_name_needs_two_visible_characters_after_removing_fillers(self):
+        for invisible in "\u115f\u1160\u3164\uffa0\u2800":
+            for value in (invisible * 2, f"A{invisible}"):
+                with self.subTest(name=value):
+                    self.assertEqual(self.create(display_name=value).status_code, 400)
+        for value in ("a \u0301", "\u034f\ufe0f", "\u200b\u200b", "AB\ud800"):
+            self.assertEqual(self.create(display_name=value).status_code, 400)
+        self.assertFalse(Player.objects.exists())
+
+        created = self.create(display_name="민\u3164트\uffa0")
+        self.assertEqual(created.status_code, 201)
+        self.assertEqual(created.json()["display_name"], "민트")
+        rejected = self.unsafe(self.browser.patch, ME_URL, {"display_name": "\u2800\u2800"})
+        self.assertEqual(rejected.status_code, 400)
+        renamed = self.unsafe(self.browser.patch, ME_URL, {"display_name": "New\u115f name"})
+        self.assertEqual(renamed.status_code, 200)
+        self.assertEqual(renamed.json()["display_name"], "New name")
+
     def test_casefolded_name_can_expand_to_96_characters(self):
         value = "ΐ" * 32
         response = self.create(display_name=value)
@@ -345,6 +377,14 @@ class PlayerApiTests(TestCase):
         self.assertGreater(int(limited["Retry-After"]), 0)
         self.assertEqual(create_from_forwarded_for("203.0.113.2").status_code, 201)
         self.assertEqual(Player.objects.count(), 2)
+
+    @patch.object(PlayerCreateThrottle, "rate", "1/hour", create=True)
+    def test_non_post_to_issuance_does_not_consume_throttle(self):
+        self.assertEqual(self.browser.get(CREATE_URL, secure=True).status_code, 405)
+        self.assertEqual(self.browser.options(CREATE_URL, secure=True).status_code, 200)
+        self.assertEqual(self.create().status_code, 201)
+        self.assertEqual(self.browser.get(CREATE_URL, secure=True).status_code, 405)
+        self.assertEqual(self.create().status_code, 429)
 
     @patch("players.views.generate_public_tag", side_effect=["111111", "222222"])
     def test_public_tag_collision_retries_without_reusing_an_existing_player(self, generate_tag):
@@ -404,6 +444,14 @@ class PlayerCleanupTests(TestCase):
             renamed = Player.objects.create(public_tag="333333")
             legacy = Player.objects.create(public_tag="444444", is_legacy=True)
             banned = Player.objects.create(public_tag="555555", is_banned=True)
+            played = Player.objects.create(public_tag="777777")
+            device = PlayerCredential.objects.create(
+                player=played, secret_hash="b" * 64, expires_at=NOW + timedelta(days=1)
+            )
+            ScoreRun.objects.create(
+                player=played, credential=device, issued_at=played.created_at,
+                expires_at=played.created_at + timedelta(hours=6),
+            )
         with patch("django.utils.timezone.now", return_value=NOW - timedelta(days=29)):
             recent = Player.objects.create(public_tag="666666")
         credential = PlayerCredential.objects.create(
@@ -418,7 +466,19 @@ class PlayerCleanupTests(TestCase):
         self.assertIn("Purged 2", stdout.getvalue())
         self.assertCountEqual(
             Player.objects.values_list("pk", flat=True),
-            [renamed.pk, legacy.pk, banned.pk, recent.pk],
+            [renamed.pk, legacy.pk, banned.pk, recent.pk, played.pk],
         )
         self.assertFalse(PlayerCredential.objects.filter(pk=credential.pk).exists())
         self.assertFalse(Player.objects.filter(pk=other_orphan.pk).exists())
+
+
+class PlayerSettingsCheckTests(TestCase):
+    def test_proxy_warning_only_applies_when_new_path_is_enabled_without_trusted_proxies(self):
+        for enabled, proxies, expected_warning in ((True, 0, True), (False, 0, False), (True, 1, False)):
+            with self.subTest(enabled=enabled, proxies=proxies):
+                with self.settings(
+                    SCORES_NEW_PATH_ENABLED=enabled,
+                    REST_FRAMEWORK={**settings.REST_FRAMEWORK, "NUM_PROXIES": proxies},
+                ):
+                    warning_ids = {message.id for message in run_checks()}
+                self.assertEqual("players.W001" in warning_ids, expected_warning)

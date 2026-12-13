@@ -120,7 +120,7 @@
 
 - 식별 단위는 `Player`다. 랭킹 집계·중복 제거·최고점은 모두 `player_id`로 한다.
 - 닉네임은 표시 전용이고 유일성을 강제하지 않는다. 대신 모든 랭킹 행에 **항상** 고정 공개 태그를 붙인다(`민트슬라임 #7Q3K`). 같은 이름이 같은 페이지에 있을 때만 붙이면 다른 기간·페이지에서 구분이 사라지므로 조건부 표시는 쓰지 않는다.
-- 표시 이름 규칙(PR 2에서 구현): NFKC 정규화 → 제어 문자(Cc/Cf, 양방향 제어 문자 포함) 제거 → 연속 공백 1칸으로 축약 → 양끝 공백 제거 → 기존 길이 규칙(한글 포함 2~20, 그 외 2~32). 정규화 결과 길이로 검사한다. 시각적으로 비슷한 문자(confusables)는 정규화로 막을 수 없으므로 태그 상시 표시와 신고·관리자 조치로 대응한다. 빈 이름으로 발급하면 기본 표시 이름은 `Player`이고 화면에는 태그가 붙어 `Player #7Q3K`로 보인다(전역 번호 없음, `PlayerN` 경쟁 조건 제거).
+- 표시 이름 규칙: NFKC 정규화 → 제어 문자(Cc/Cf, 양방향 제어 문자 포함), 한글 채움 문자(U+115F·U+1160·U+3164·U+FFA0), 점자 공백(U+2800) 제거 → 연속 공백 1칸으로 축약 → 양끝 공백 제거 → 길이 검사(한글 포함 2~20, 그 외 2~32). 정규화 결과에 공백과 결합 부호를 제외한 글자·숫자·문장 부호·기호가 2자 이상 있어야 한다. 시각적으로 비슷한 문자(confusables)는 정규화로 막을 수 없으므로 태그 상시 표시와 신고·관리자 조치로 대응한다. 이름 필드를 생략하거나 빈 문자열·공백만 보내 발급하면 기본 표시 이름은 `Player`이고 화면에는 태그가 붙어 `Player #7Q3K`로 보인다.
 
 ### 2.3 데이터 모델 (제안)
 
@@ -236,7 +236,7 @@ D3의 추천은 **쿠키 + 명시적 CSRF 토큰 전달**이다.
 - 자격 증명은 **남의 Player 이름으로 기록하는 것(Player 귀속 사칭)** 을 막는다. **같은 표시 이름을 쓰는 것(표시명 위장)** 은 막지 않으며, 상시 태그·변경 이력·신고로 대응한다.
 - 다계정은 막지 못한다. IP 제한은 사람당 1개를 보장하지 못하고 공유 IP(NAT)에서 정상 사용자를 막을 수 있으므로 낮은 수준의 속도 제한만 두고, 랭킹 품질은 ban·flag 검토로 관리한다.
 - 역할별 제한(설정값 예시): Player 발급 IP당 시간당 20, run 발급 Player당 분당 6, 점수 제출 Player당 분당 6.
-- DRF 스로틀은 근사치이고 여러 gunicorn 워커가 같은 카운터를 보려면 **공유 캐시**(Redis `EVENT_REDIS_URL` 재사용)가 필요하다. Railway 프록시 뒤 실제 IP를 위해 `NUM_PROXIES`를 맞춘다.
+- DRF 스로틀은 근사치이고 여러 gunicorn 워커가 같은 카운터를 보려면 **공유 캐시**(Redis `EVENT_REDIS_URL` 재사용)가 필요하다. Railway 프록시 뒤 실제 IP를 위해 `NUM_PROXIES`를 신뢰하는 프록시 수에 맞춘다. 새 경로가 켜진 상태에서 값이 0이면 `python manage.py check`가 `players.W001` 경고를 낸다.
 - IP 카운터는 스로틀 창 길이의 캐시 TTL로만 보관하고 DB에 IP를 저장하지 않는다(D13).
 - 기본 표시 이름은 `Player`이고 화면에는 `Player #7Q3K`처럼 태그가 한 번만 붙는다.
 
@@ -281,7 +281,7 @@ D3의 추천은 **쿠키 + 명시적 CSRF 토큰 전달**이다.
 }
 ```
 
-`request_digest`는 위 본문을 키 정렬 JSON으로 정규화한 SHA-256이다.
+`request_digest`는 위 본문을 키 정렬 JSON으로 정규화한 SHA-256이다. PR 3a에서는 `run_id`(표준 UUID 문자열), `score`, `base_score`, `is_clear`, `play_seconds`(실수, 0은 0.0), `client_version`만 공백 없이 직렬화한다. `playlog`는 저장과 해시 계산에서 모두 제외한다.
 
 **상태 전이표.** 모든 경우를 하나의 `transaction.atomic()`에서 처리한다. "쓰는 행"에 없는 행은 만들거나 바꾸지 않는다.
 
@@ -310,7 +310,7 @@ D3의 추천은 **쿠키 + 명시적 CSRF 토큰 전달**이다.
 - `score`, `base_score`: JSON 정수(소수부 없음), 0 이상, 2^31-1 이하. 문자열·bool·NaN·Infinity 거부. 지금처럼 0으로 바꿔 저장하지 않는다.
 - `play_seconds`: 유한 실수, 0 이상, 초 단위.
 - `is_clear`: JSON bool.
-- `client_version`: 최소 버전 이상(미달은 400 `client_outdated`).
+- `client_version`: 점으로 구분한 세 정수(최대 32자)를 순서대로 비교한다. `SCORES_MIN_CLIENT_VERSION`(기본 `0.0.0`) 미만인 신규 제출은 400 `client_outdated`로 거부한다. 이미 결정된 run의 재시도는 기존 영수증 규칙을 따른다.
 - 본문 전체 64KB 이하.
 
 정합성 규칙(상수는 설정값):
@@ -414,7 +414,7 @@ PR 6 통합 테스트(하나의 시나리오): 같은 닉네임 `Score` 중복 2
 |---|---|---|
 | `SCORES_LEGACY_WRITES` | on (PR 8에서 off) | off면 레거시 `POST /api/scores/`와 구 `POST /api/playlogs/`가 410 `legacy_closed` |
 | `SCORES_NEW_PATH_ENABLED` | off | on일 때만 `POST /api/players/`, `POST /api/scores/runs/`, `.../submit/`가 열림. 판정 규칙(PR 3b)과 로그 결합(PR 4)이 배포된 뒤 PR 5와 함께 켠다. 그래서 PR 3a 단독으로는 검사 없는 새 쓰기가 생기지 않는다 |
-| `SCORES_WRITES_PAUSED` | off | on이면 위 모든 쓰기(레거시·새 경로·플레이어 발급·이름 변경)가 503 `writes_paused`. 읽기는 유지 |
+| `SCORES_WRITES_PAUSED` | off | on이면 모든 쓰기(레거시·새 경로·플레이어 발급·이름 변경·자격 증명 폐기)가 503 `writes_paused`. 읽기는 유지하되 자격 증명 만료는 연장하지 않음 |
 | `SCORES_LEADERBOARD_BY_PLAYER` | off (PR 8에서 on) | Player 모드 랭킹 |
 
 **모드별 롤백 하한.**

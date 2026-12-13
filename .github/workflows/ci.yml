@@ -84,6 +84,20 @@ jobs:
     name: Django checks and tests
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: ranking_ci
+          POSTGRES_USER: ranking_ci
+          POSTGRES_PASSWORD: ci-local-only
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U ranking_ci -d ranking_ci"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
     defaults:
       run:
         working-directory: backend
@@ -98,4 +112,9 @@ jobs:
           cache-dependency-path: backend/requirements.txt
       - run: python -m pip install -r requirements.txt
       - run: python manage.py check
-      - run: python manage.py test
+      - name: Test with SQLite
+        run: python manage.py test
+      - name: Test with PostgreSQL
+        env:
+          DATABASE_URL: postgresql://ranking_ci:ci-local-only@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/ranking_ci
+        run: python manage.py test

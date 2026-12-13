@@ -1,12 +1,12 @@
 from datetime import timedelta
 
-from django.apps import apps
 from django.core.management.base import BaseCommand
 from django.db import transaction
 from django.db.models import Exists, OuterRef
 from django.utils import timezone
 
 from players.models import Player, PlayerNameChange
+from scores.models import ScoreRun
 
 
 class Command(BaseCommand):
@@ -16,17 +16,10 @@ class Command(BaseCommand):
         cutoff = timezone.now() - timedelta(days=30)
         candidates = Player.objects.filter(
             created_at__lte=cutoff, is_legacy=False, is_banned=False
-        ).filter(~Exists(PlayerNameChange.objects.filter(player_id=OuterRef("pk"))))
-
-        # ScoreRun is installed by the next ranking migration.
-        try:
-            score_run = apps.get_model("scores", "ScoreRun")
-        except LookupError:
-            pass
-        else:
-            candidates = candidates.filter(
-                ~Exists(score_run.objects.filter(player_id=OuterRef("pk")))
-            )
+        ).filter(
+            ~Exists(PlayerNameChange.objects.filter(player_id=OuterRef("pk"))),
+            ~Exists(ScoreRun.objects.filter(player_id=OuterRef("pk"))),
+        )
 
         count = 0
         for player_id in list(candidates.values_list("pk", flat=True)):

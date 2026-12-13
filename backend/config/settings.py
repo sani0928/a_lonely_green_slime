@@ -152,7 +152,11 @@ EVENT_REDIS_URL = os.environ.get("EVENT_REDIS_URL", os.environ.get("REDIS_URL", 
 EVENT_GAME_WS_URL = os.environ.get("EVENT_GAME_WS_URL", "")
 EVENT_AUTHORITATIVE_CORE_READY = os.environ.get("EVENT_AUTHORITATIVE_CORE_READY", "0") == "1"
 
-SCORES_NEW_PATH_ENABLED = os.environ.get("SCORES_NEW_PATH_ENABLED", "0") == "1"
+SCORES_LEGACY_WRITES = os.environ.get("SCORES_LEGACY_WRITES", "1").lower() in {"1", "on"}
+SCORES_NEW_PATH_ENABLED = os.environ.get("SCORES_NEW_PATH_ENABLED", "0").lower() in {"1", "on"}
+SCORES_WRITES_PAUSED = os.environ.get("SCORES_WRITES_PAUSED", "0").lower() in {"1", "on"}
+SCORES_LEADERBOARD_BY_PLAYER = os.environ.get("SCORES_LEADERBOARD_BY_PLAYER", "0").lower() in {"1", "on"}
+SCORES_MIN_CLIENT_VERSION = os.environ.get("SCORES_MIN_CLIENT_VERSION", "0.0.0")
 
 CACHES = {
     "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"},

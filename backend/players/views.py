@@ -37,6 +37,7 @@ TAG_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 TAG_LENGTH = 6
 TAG_ATTEMPTS = 8
 NAME_CHANGE_INTERVAL = timedelta(days=1)
+INVISIBLE_NAME_CHARACTERS = frozenset("\u115f\u1160\u3164\uffa0\u2800")
 
 
 @never_cache
@@ -47,7 +48,7 @@ def csrf_token(request):
 
 
 def csrf_failure(request, reason=""):
-    if request.resolver_match and request.resolver_match.namespace == "players":
+    if request.resolver_match and request.resolver_match.namespace in {"players", "score_runs"}:
         response = JsonResponse({"code": "csrf_failed"}, status=403)
         add_never_cache_headers(response)
         return response
@@ -68,12 +69,13 @@ def normalized_name(data, *, allow_default=False):
     value = data.get("display_name", "" if allow_default else None)
     if not isinstance(value, str):
         return None
+    if allow_default and not value.strip():
+        return "Player"
     value = "".join(
-        char for char in normalize("NFKC", value) if category(char) not in {"Cc", "Cf"}
+        char for char in normalize("NFKC", value)
+        if category(char) not in {"Cc", "Cf"} and char not in INVISIBLE_NAME_CHARACTERS
     )
     value = " ".join(value.split())
-    if not value and allow_default:
-        return "Player"
     has_hangul = any(
         "\u1100" <= char <= "\u11ff"
         or "\u3131" <= char <= "\u318e"
@@ -81,7 +83,9 @@ def normalized_name(data, *, allow_default=False):
         or "\uac00" <= char <= "\ud7ff"
         for char in value
     )
-    if 2 <= len(value) <= (20 if has_hangul else 32):
+    if len(value) > (20 if has_hangul else 32) or any(category(char) == "Cs" for char in value):
+        return None
+    if sum(category(char)[0] in "LNPS" for char in value) >= 2:
         return value
     return None
 
@@ -94,11 +98,24 @@ class PublicTagUnavailable(APIException):
     status_code = status.HTTP_503_SERVICE_UNAVAILABLE
 
 
-@method_decorator(never_cache, name="dispatch")
-@method_decorator(csrf_protect, name="dispatch")
 class PlayerAPIView(APIView):
     authentication_classes = (PlayerCredentialAuthentication,)
     renderer_classes = (JSONRenderer,)
+    paused_methods = ()
+    requires_new_path = False
+
+    @method_decorator(never_cache)
+    def dispatch(self, request, *args, **kwargs):
+        if request.method in self.paused_methods and settings.SCORES_WRITES_PAUSED:
+            return JsonResponse({"code": "writes_paused"}, status=503)
+        if request.method == "POST" and self.requires_new_path and not settings.SCORES_NEW_PATH_ENABLED:
+            return JsonResponse({"code": "not_found"}, status=404)
+        return self.csrf_dispatch(request, *args, **kwargs)
+
+    # DRF's as_view() is CSRF-exempt, so protect the inner dispatch.
+    @method_decorator(csrf_protect)
+    def csrf_dispatch(self, request, *args, **kwargs):
+        return super().dispatch(request, *args, **kwargs)
 
     def handle_exception(self, exc):
         response = super().handle_exception(exc)
@@ -110,6 +127,8 @@ class PlayerAPIView(APIView):
         response = super().finalize_response(request, response, *args, **kwargs)
         if (
             200 <= response.status_code < 300
+            and not settings.SCORES_WRITES_PAUSED
+            and request.method != "DELETE"
             and request.auth is not None
             and refresh_credential(request.auth)
         ):
@@ -120,13 +139,8 @@ class PlayerAPIView(APIView):
 class PlayerCreateView(PlayerAPIView):
     authentication_classes = ()
     throttle_classes = (PlayerCreateThrottle,)
-
-    def dispatch(self, request, *args, **kwargs):
-        if request.method == "POST" and not settings.SCORES_NEW_PATH_ENABLED:
-            response = JsonResponse({"code": "not_found"}, status=404)
-            add_never_cache_headers(response)
-            return response
-        return super().dispatch(request, *args, **kwargs)
+    paused_methods = ("POST",)
+    requires_new_path = True
 
     @sensitive_variables("secret")
     @transaction.atomic
@@ -163,6 +177,8 @@ class PlayerCreateView(PlayerAPIView):
 
 
 class PlayerMeView(PlayerAPIView):
+    paused_methods = ("PATCH",)
+
     def get(self, request):
         return Response(player_data(request.user))
 
@@ -195,6 +211,8 @@ class PlayerMeView(PlayerAPIView):
 
 
 class PlayerCredentialView(PlayerAPIView):
+    paused_methods = ("DELETE",)
+
     def delete(self, request):
         PlayerCredential.objects.filter(pk=request.auth.pk, revoked_at__isnull=True).update(
             revoked_at=timezone.now(), revoke_reason="device_revoked"
