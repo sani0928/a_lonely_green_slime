@@ -27,7 +27,7 @@ export function mountMenuSession(loadAccount, loadEvent) {
     reset();
     request = new AbortController();
     const { signal } = request;
-    const started = Date.now();
+    const started = performance.now();
     // The event endpoint already checks the Google account on OAuth return.
     const load = renderEvent ? loadEvent : loadAccount;
     const status = await load(signal).catch(() => null);
@@ -39,18 +39,16 @@ export function mountMenuSession(loadAccount, loadEvent) {
     if (status.authenticated && !status.signup_required) {
       // Older servers omit the lifetime. Never infer login from a local Player.
       if (status.session_remaining_ms !== undefined) {
-        // Time before the DB check is already reflected in the lifetime.
-        const received = Date.now();
-        const checked = status.session_checked_at_ms;
-        const comparable = Number.isFinite(checked) && started <= checked && checked <= received;
-        const remaining = status.session_remaining_ms - (comparable ? received - checked : 0);
-        if (!Number.isFinite(status.session_remaining_ms) || remaining <= 0) {
+        const ttl = status.session_remaining_ms;
+        if (!Number.isFinite(ttl) || ttl <= 0) {
           renderEvent?.({ ...status, authenticated: false, active_run_id: null });
           return;
         }
-        // With clock skew or a legacy server, the response may already be
-        // expired. Confirm once only if the request lasted at least its TTL.
-        if (!comparable && received - started >= remaining) {
+        // The server sampled the TTL somewhere within this round trip. Its
+        // earliest possible expiry is request start + TTL, regardless of
+        // clock skew. Crossing that bound means uncertainty, not logout.
+        const remaining = ttl - (performance.now() - started);
+        if (remaining <= 0) {
           if (canRetry) return refresh(false);
           renderEvent?.(null);
           return;

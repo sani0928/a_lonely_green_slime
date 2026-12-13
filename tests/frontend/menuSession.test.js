@@ -89,93 +89,127 @@ test("late success cannot revive a logged-out or destroyed menu", async (t) => {
   assert.equal(calls.length, 3);
 });
 
-function clock(t) {
+const SERVER_START = 1_800_000_000_000;
+
+function clock(t, skew = 0) {
   const timers = createManualTimers();
   t.mock.method(globalThis, "setTimeout", timers.setTimeout);
   t.mock.method(globalThis, "clearTimeout", timers.clearTimeout);
-  let now = 1_800_000_000_000;
-  t.mock.method(Date, "now", () => now);
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  t.mock.method(Date, "now", () => SERVER_START + skew + elapsed);
   return (ms) => {
-    now += ms;
+    elapsed += ms;
     timers.advance(ms);
   };
 }
 
-test("a slow request before the server check does not expire a valid event session", async (t) => {
-  const { session, badge, calls, title } = setup(t);
-  const advance = clock(t);
-  let last;
-  session.openEvent(title, status => { last = status; });
-  advance(7031);
-  const checked = Date.now();
-  advance(67);
-  calls[0].resolve({ authenticated: true, session_checked_at_ms: checked, session_remaining_ms: 4969 });
-  await new Promise(setImmediate);
-  assert.equal(last.authenticated, true);
-  assert.equal(badge.hidden, false);
-  advance(4901);
-  assert.equal(calls.length, 1);
-  assert.equal(badge.hidden, false);
-  advance(1);
-  assert.equal(calls.length, 2);
-  assert.equal(badge.hidden, true);
-  calls[1].resolve({ authenticated: false });
-  await new Promise(setImmediate);
-  assert.equal(last.authenticated, false);
-  advance(60000);
-  assert.equal(calls.length, 2);
-});
-
-test("a response held past expiry cannot restore the badge or event entry", async (t) => {
-  const { session, badge, calls, title } = setup(t);
-  const advance = clock(t);
-  let last;
-  session.openEvent(title, status => { last = status; });
-  const checked = Date.now();
-  advance(7098);
-  calls[0].resolve({
-    authenticated: true, session_checked_at_ms: checked, session_remaining_ms: 4969, active_run_id: "run",
+for (const skew of [6000, -6000, 0, 86400000, -86400000]) {
+  test(`delay before the check preserves a valid session (clock offset ${skew} ms)`, async (t) => {
+    const { session, badge, calls, title } = setup(t);
+    const advance = clock(t, skew);
+    let last;
+    session.openEvent(title, status => { last = status; });
+    advance(7098);
+    // A 12s session was checked at 7053ms. Even if a server sends its
+    // wall time, we cannot tell which side of the check caused the delay.
+    calls[0].resolve({
+      authenticated: true, session_checked_at_ms: SERVER_START + 7053, session_remaining_ms: 4947,
+    });
+    await new Promise(setImmediate);
+    assert.equal(last, undefined);
+    assert.equal(badge.hidden, true);
+    assert.deepEqual(calls.map(c => c.source), ["event", "event"]);
+    advance(20);
+    calls[1].resolve({ authenticated: true, session_remaining_ms: 4902 });
+    await new Promise(setImmediate);
+    assert.equal(last.authenticated, true);
+    assert.equal(badge.hidden, false);
+    advance(4881);
+    assert.equal(calls.length, 2);
+    assert.equal(badge.hidden, false);
+    advance(1);
+    assert.equal(calls.length, 3);
+    assert.equal(badge.hidden, true);
+    calls[2].resolve({ authenticated: false });
+    await new Promise(setImmediate);
+    assert.equal(last.authenticated, false);
+    advance(60000);
+    assert.equal(calls.length, 3);
   });
-  await new Promise(setImmediate);
-  assert.equal(last.authenticated, false);
-  assert.equal(last.active_run_id, null);
-  assert.equal(badge.hidden, true);
-  advance(60000);
-  assert.equal(calls.length, 1);
-});
 
-test("an ambiguous slow response with clock skew gets at most one confirmation", async (t) => {
-  const { session, badge, calls } = setup(t);
-  const advance = clock(t);
-  const pending = session.refresh();
-  const skewed = { authenticated: true, session_checked_at_ms: Date.now() + 60000, session_remaining_ms: 4969 };
-  advance(7098);
-  calls[0].resolve(skewed);
-  await new Promise(setImmediate);
-  assert.equal(badge.hidden, true);
-  assert.equal(calls.length, 2);
-  advance(7098);
-  calls[1].resolve(skewed);
-  await pending;
-  advance(60000);
-  assert.equal(badge.hidden, true);
-  assert.equal(calls.length, 2);
-});
+  test(`delay after the check cannot restore expired event entry (clock offset ${skew} ms)`, async (t) => {
+    const { session, badge, calls, title } = setup(t);
+    const advance = clock(t, skew);
+    let last;
+    session.openEvent(title, status => { last = status; });
+    advance(7098);
+    calls[0].resolve({
+      authenticated: true, session_checked_at_ms: SERVER_START, session_remaining_ms: 4947, active_run_id: "run",
+    });
+    await new Promise(setImmediate);
+    assert.equal(badge.hidden, true);
+    assert.equal(last, undefined);
+    assert.equal(calls.length, 2);
+    calls[1].resolve({ authenticated: false, active_run_id: null });
+    await new Promise(setImmediate);
+    assert.equal(last.authenticated, false);
+    assert.equal(last.active_run_id, null);
+    assert.equal(badge.hidden, true);
+    advance(60000);
+    assert.equal(calls.length, 2);
+  });
+}
 
-test("expiry triggers one check, with no periodic polling", async (t) => {
+test("4s delivery delay cannot extend a 5s session, even with a large clock offset", async (t) => {
   const { session, badge, calls } = setup(t);
-  const advance = clock(t);
+  const advance = clock(t, 86400000);
   const pending = session.refresh();
-  calls[0].resolve({ authenticated: true, session_remaining_ms: 60000 });
+  advance(4000);
+  calls[0].resolve({ authenticated: true, session_checked_at_ms: SERVER_START, session_remaining_ms: 5000 });
   await pending;
-  advance(59999);
+  advance(999);
   assert.equal(calls.length, 1);
   assert.equal(badge.hidden, false);
   advance(1);
   assert.equal(badge.hidden, true);
+  assert.equal(calls.length, 2);
   calls[1].resolve({ authenticated: false });
   await new Promise(setImmediate);
-  advance(120000);
+  advance(60000);
   assert.equal(calls.length, 2);
+});
+
+test("two ambiguous replies stop at one confirmation without showing a login button", async (t) => {
+  const { session, badge, calls, title } = setup(t);
+  const advance = clock(t);
+  let last;
+  session.openEvent(title, status => { last = status; });
+  for (let i = 0; i < 2; i++) {
+    advance(5000);
+    calls[i].resolve({ authenticated: true, session_remaining_ms: 5000 });
+    await new Promise(setImmediate);
+  }
+  advance(60000);
   assert.equal(badge.hidden, true);
+  assert.equal(last, null);
+  assert.equal(calls.length, 2);
+});
+
+test("logout supersedes a delayed confirmation, including its timer", async (t) => {
+  const { session, badge, calls } = setup(t);
+  const advance = clock(t);
+  const first = session.refresh();
+  advance(7000);
+  calls[0].resolve({ authenticated: true, session_remaining_ms: 5000 });
+  await new Promise(setImmediate);
+  const logout = session.refresh();
+  assert.equal(calls[1].signal.aborted, true);
+  calls[2].resolve({ authenticated: false });
+  await logout;
+  calls[1].resolve({ authenticated: true, session_remaining_ms: 5000 });
+  await first;
+  assert.equal(badge.hidden, true);
+  advance(60000);
+  assert.equal(calls.length, 3);
 });
