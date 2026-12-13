@@ -598,18 +598,27 @@ function updateFragmentCapWarning(scene, isFull) {
   });
 }
 
+function formatHudTime(seconds) {
+  const minutes = Math.floor(seconds / 60);
+  return `${String(minutes).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
 export function updateDashboard(scene) {
+  const elapsed = Math.max(0, Math.floor(scene.elapsedTime || 0));
+  // Event play skips the local timer and score pickup handlers.
+  if (scene.serverControlled) {
+    scene.timerText?.setText(formatHudTime(elapsed));
+    scene.timerText?.setFill(elapsed >= CLEAR_TIME_SEC ? "#66bb6a" : "#ffffff");
+    scene.scoreValueText?.setText(String(scene.score ?? 0));
+  }
+
   if (scene.objectiveText) {
-    const elapsed = Math.max(0, Math.floor(scene.elapsedTime || 0));
     if (elapsed >= CLEAR_TIME_SEC || scene.isClearAchieved) {
       scene.objectiveText.setText(t("common.endlessObjective"));
       scene.objectiveText.setFill("#66bb6a");
     } else {
       const remaining = Math.max(0, Math.floor(CLEAR_TIME_SEC - elapsed));
-      const m = Math.floor(remaining / 60);
-      const s = remaining % 60;
-      const timeStr = `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-      scene.objectiveText.setText(t("common.clearObjectiveIn", { time: timeStr }));
+      scene.objectiveText.setText(t("common.clearObjectiveIn", { time: formatHudTime(remaining) }));
       scene.objectiveText.setFill("#cfd8dc");
     }
   }
