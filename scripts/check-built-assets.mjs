@@ -30,6 +30,15 @@ globalThis.fetch = async () => new Response("{}");
 for (const route of ["/", "/ko/"]) {
   const page = new URL(route, origin);
   const html = await readFile(new URL(`${route.slice(1)}index.html`, dist), "utf8");
+  const manifestPath = html.match(/<link rel="manifest" href="([^"]+)"/)?.[1];
+  assert.ok(manifestPath, `${route} is missing its manifest`);
+  const manifest = new URL(manifestPath, page);
+  const { icons } = JSON.parse(await readFile(new URL(manifest.pathname.slice(1), dist), "utf8"));
+  for (const icon of icons) {
+    const url = new URL(icon.src, manifest);
+    assert.equal(url.origin, origin);
+    assert.ok((await stat(new URL(url.pathname.slice(1), dist))).isFile(), url.pathname);
+  }
   const script = html.match(/<script\b[^>]*\btype="module"[^>]*\bsrc="([^"]+)"/);
   assert.ok(script, `${route} is missing its built module entry`);
   const entry = new URL(new URL(script[1], page).pathname.slice(1), dist);

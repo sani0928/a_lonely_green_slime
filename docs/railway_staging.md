@@ -77,7 +77,7 @@ https://<staging-django-domain>/auth/google/callback/
 
 ## 로컬 앱에서 Staging DB 사용
 
-`npm run dev`는 Vite, 로컬 Django(`:8000`), 로컬 이벤트 서버(`:8081`)를 함께 실행한다. 두 로컬 서버는 Railway staging의 DB와 Redis에 연결하고, 브라우저는 로컬 Django API를 호출한다.
+일반 프런트 개발은 [루트의 `npm run dev`](../README.md#로컬-개발)만 사용한다. 아래 설정은 로컬 Django와 이벤트 서버까지 직접 실행하는 `npm run dev:stack` 전용이다. 두 로컬 서버는 Railway staging의 DB와 Redis에 연결하고, 브라우저는 로컬 Django API를 호출한다.
 
 1. Railway staging의 `Postgres`와 `Redis` 서비스에서 **Settings -> Networking -> Public Access**를 각각 추가한다.
 2. `Postgres`의 `DATABASE_PUBLIC_URL`과 `Redis`의 `REDIS_PUBLIC_URL`을 복사한다. `DATABASE_URL`과 `REDIS_URL`은 Railway 내부 전용이므로 로컬에서 사용할 수 없다.
@@ -104,7 +104,7 @@ EVENT_ALLOWED_ORIGIN=http://localhost:5173
 http://localhost:8000/auth/google/callback/
 ```
 
-6. 처음 한 번만 `backend` 폴더에서 `.\.venv\Scripts\python.exe manage.py migrate`를 실행한 뒤, 저장소 루트에서 `npm run dev`를 실행한다.
+6. 처음 한 번만 `backend` 폴더에서 `.\.venv\Scripts\python.exe manage.py migrate`를 실행한 뒤, 저장소 루트에서 `npm run dev:stack`을 실행한다.
 
 `backend/.env.local`과 `event-server/.env.local`은 Git에서 제외된다. Railway staging의 `DATABASE_PUBLIC_URL`과 `REDIS_PUBLIC_URL`만 사용하며, 운영 데이터베이스·Redis URL을 복사해서는 안 된다. 공개 TCP 연결은 네트워크 egress 비용이 발생할 수 있으므로 테스트를 마치면 Public Access를 해제한다.
 

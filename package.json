@@ -4,7 +4,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node scripts/dev-stack.mjs",
+    "dev": "node scripts/dev.mjs",
+    "dev:stack": "node scripts/dev-stack.mjs",
     "dev:web": "vite",
     "build": "vite build",
     "test": "node --test \"tests/**/*.test.js\"",
