@@ -218,6 +218,7 @@
     "createNickname": "생성",
     "consent": "최대 60분 동안 플레이할 수 있으며, 서버가 확정한 기록만 반영됩니다. 경품 발송을 위해서만 이메일을 사용한다는 내용에 동의합니다.",
     "googleLogin": "Google로 로그인",
+    "googleSignedIn": "Google 로그인됨",
     "enter": "이벤트 입장",
     "resume": "이벤트 이어하기",
     "entryClosed": "이벤트 신규 입장이 마감되었습니다.",

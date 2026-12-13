@@ -14,6 +14,7 @@ from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token
 
 from .models import GoogleAccount
+from .session import remaining_session_ms
 
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -124,7 +125,11 @@ def me(request):
         return JsonResponse({"authenticated": False, "signup_required": True})
     if not request.user.is_authenticated or not hasattr(request.user, "google_account"):
         return JsonResponse({"authenticated": False, "signup_required": False})
-    return JsonResponse({"authenticated": True, "nickname": request.user.google_account.event_nickname})
+    return JsonResponse({
+        "authenticated": True,
+        "nickname": request.user.google_account.event_nickname,
+        "session_remaining_ms": remaining_session_ms(request),
+    })
 
 
 @require_POST

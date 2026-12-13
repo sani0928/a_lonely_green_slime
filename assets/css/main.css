@@ -1164,7 +1164,44 @@ canvas {
   justify-content: flex-end;
 }
 
+/* Shared by the main menu and the OAuth return panel. */
+.google-session {
+  align-self: flex-start;
+  padding: 6px 10px;
+  color: #b7f5bf;
+  background: #14251b;
+  border: 1px solid #40764a;
+  box-shadow: 2px 2px #101010;
+  font-size: 15px;
+  line-height: 1.2;
+  pointer-events: none;
+}
+.google-session::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 8px;
+  vertical-align: 1px;
+  background: #7cfc80;
+}
+#game-container > .google-session {
+  position: fixed;
+  top: max(10px, env(safe-area-inset-top));
+  right: max(14px, env(safe-area-inset-right));
+  z-index: 1;
+}
+.event-overlay-panel .google-session {
+  margin-bottom: 12px;
+}
+
 /* === Weekly event === */
+.event-overlay-panel [hidden] {
+  display: none;
+}
+#event-nickname-input {
+  min-width: 0;
+}
 .event-overlay-panel {
   width: min(720px, 92vw);
   max-height: min(760px, 86vh);
@@ -1195,6 +1232,8 @@ canvas {
   margin-top: 18px;
 }
 .event-board-grid section {
+  min-width: 0;
+  overflow-wrap: anywhere;
   min-height: 140px;
   padding: 12px;
   border: 1px solid rgba(255, 200, 87, 0.3);
