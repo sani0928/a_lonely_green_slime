@@ -34,6 +34,7 @@ import { BADGES } from "../badges/badgeDefinitions.js";
 import { t } from "../i18n.js";
 import { BALANCE } from "../core/balance.js";
 import { randomFrom, randomInt } from "../core/random.js";
+import { createPixelCoin } from "../render/coinSprite.js";
 
 /** Skip reward score when skipping a badge draw result, by rarity. */
 const { cells, damage: hitTuning, enemies, fragments, modes: { regular } } = BALANCE;
@@ -294,15 +295,6 @@ function getBaseKillScore(enemy) {
   return enemies.fallbackScore;
 }
 
-/** Coin tier by score value: 100+ diamond, 50+ gold, 30+ silver, otherwise copper. */
-function getCoinKindForValue(value) {
-  const v = Math.max(0, Math.floor(value || 0));
-  if (v >= 100) return "diamond";
-  if (v >= 50) return "gold";
-  if (v >= 30) return "silver";
-  return "copper";
-}
-
 function spawnCoinsForEnemy(scene, enemy, baseScore) {
   if (!scene || !enemy) return;
   if (!scene.coins || !scene.coins.create) return;
@@ -323,18 +315,7 @@ function spawnCoinsForEnemy(scene, enemy, baseScore) {
     scene.coinFrames;
 
   if (canUsePixelCoins) {
-    const effectiveScore = modifyKillScore(scene, baseScore);
-    const kind = getCoinKindForValue(effectiveScore);
-    const frames = scene.coinFrames || {};
-    const frameIndex = frames[kind];
-    if (typeof frameIndex === "number") {
-      coin = scene.coins.create(x, y, "coins", frameIndex);
-    } else {
-      coin = scene.coins.create(x, y, "coins");
-    }
-    if (coin && coin.setScale) {
-      coin.setScale(pickups.coinPixelScale);
-    }
+    coin = createPixelCoin(scene, x, y, modifyKillScore(scene, baseScore));
   } else {
     coin = scene.coins.create(x, y, "coin");
   }
