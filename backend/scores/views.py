@@ -43,7 +43,26 @@ def _generate_auto_player_nickname():
             continue
         if n > max_n:
             max_n = n
-    return f"Player{max_n + 1}" if max_n > 0 else "Player1"
+    candidate = f"Player{max_n + 1}"
+    if len(candidate) <= Score._meta.get_field("nickname").max_length:
+        return candidate
+
+    # A user can explicitly submit Player followed by 26 nines. Truncating
+    # the successor would silently group it with an existing legacy player.
+    # Only on overflow, fill a gap and exclude pending attempts and player
+    # names as well as legacy keys, using one snapshot across all four sources.
+    score_names = Score.objects.filter(nickname__startswith="Player").order_by()
+    attempt_names = ScoreAttempt.objects.filter(nickname__startswith="Player").order_by()
+    display_names = Player.objects.filter(display_name__startswith="Player")
+    occupied = set(score_names.values_list("nickname", flat=True).union(
+        attempt_names.values_list("nickname", flat=True),
+        display_names.values_list("display_name", flat=True),
+        reserved,
+    ).iterator())
+    number = 1
+    while f"Player{number}" in occupied:
+        number += 1
+    return f"Player{number}"
 
 
 def _has_hangul(value: str):

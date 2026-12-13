@@ -344,6 +344,55 @@ class LegacyBackfillTests(TransactionTestCase):
         self.assertEqual(ScoreAttempt.objects.get(player__legacy_nickname="Player1").score, 10)
         self.assertEqual(ScoreAttempt.objects.get(player__legacy_nickname="Player2").score, 80)
 
+    def test_auto_name_overflow_after_backfilling_only_an_attempt(self):
+        maximum = "Player" + "9" * 26
+        ScoreAttempt.objects.create(nickname=maximum, score=10)
+        backfill.backfill(apps, connection.alias, automatic=True)
+        original = Player.objects.get(legacy_nickname=maximum)
+
+        response = self.client.post(SCORES_URL, {"nickname": "", "score": 80}, content_type="application/json")
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["nickname"], "Player1")
+        self.assertEqual(Score.objects.get().nickname, "Player1")
+        backfill.backfill(apps, connection.alias, automatic=True)
+        self.assertEqual(ScoreAttempt.objects.get(player=original).score, 10)
+        self.assertEqual(ScoreAttempt.objects.get(player__legacy_nickname="Player1").score, 80)
+
+    def test_auto_name_overflow_skips_occupied_keys_and_preserves_explicit_maximum(self):
+        maximum = "Player" + "9" * 26
+        truncated = "Player1" + "0" * 25
+        Score.objects.create(nickname=maximum, score=10)
+        Score.objects.create(nickname=truncated, score=20)
+        ScoreAttempt.objects.create(nickname="Player2", score=30)
+        backfill.backfill(apps, connection.alias, automatic=True)
+        Score.objects.create(nickname="Player1", score=40)
+        ScoreAttempt.objects.create(nickname="Player3", score=50)
+        Player.objects.create(public_tag="REAL04", display_name="Player4")
+
+        for name, expected in (("Player", "Player5"), ("", "Player6"), (maximum, maximum)):
+            response = self.client.post(
+                SCORES_URL, {"nickname": name, "score": 80}, content_type="application/json"
+            )
+            self.assertEqual(response.status_code, 201)
+            self.assertEqual(response.json()["nickname"], expected)
+            self.assertEqual(Score.objects.get(nickname=expected, player=None).score, 80)
+        self.assertEqual(Score.objects.get(player__legacy_nickname=maximum).score, 10)
+        backfill.backfill(apps, connection.alias, automatic=True)
+        self.assertEqual(Score.objects.get(player__legacy_nickname=maximum).score, 80)
+        self.assertEqual(Score.objects.get(player__legacy_nickname=truncated).score, 20)
+        self.assertEqual(ScoreAttempt.objects.get(player__legacy_nickname="Player2").score, 30)
+        self.assertEqual(ScoreAttempt.objects.get(player__legacy_nickname="Player3").score, 50)
+        for name in ("Player5", "Player6"):
+            self.assertEqual(ScoreAttempt.objects.get(player__legacy_nickname=name).score, 80)
+
+    def test_auto_name_uses_last_valid_number_before_filling_gaps(self):
+        Score.objects.create(nickname="Player" + "9" * 25 + "8", score=10)
+        for expected in ("Player" + "9" * 26, "Player1"):
+            response = self.client.post(SCORES_URL, {"score": 80}, content_type="application/json")
+            self.assertEqual(response.status_code, 201)
+            self.assertEqual(response.json()["nickname"], expected)
+            self.assertTrue(ScoreAttempt.objects.filter(nickname=expected).exists())
+
     def test_deferred_work_retries_collisions_and_commits_only_completed_batches(self):
         Player.objects.create(public_tag="TAG001")
         for name in ("First", "Next"):
