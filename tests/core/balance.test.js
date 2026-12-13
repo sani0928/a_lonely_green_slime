@@ -18,7 +18,12 @@ test("the balance, including arrays and mode overrides, is deeply frozen", () =>
   assert.throws(() => { BALANCE.modes.event.maxSeconds += 1; }, TypeError);
 });
 
+test("regular and event weak-tier curves share the same endpoint", () => {
+  assert.equal(BALANCE.difficulty.weakTierDrop, 1 - BALANCE.difficulty.weakTierEnd);
+});
+
 test("balance hash is FNV-1a 64 over lexically sorted UTF-8 JSON", () => {
+  assert.equal(balanceHash(), "d744d975ef4c4895");
   assert.equal(balanceHash({}), "08f44b07b5901a25");
   assert.equal(balanceHash({ 한글: 1 }), "18ad3797dc0247ba");
   assert.equal(balanceHash({ z: [3, { b: 2, a: [null, true, 0.125] }], a: false }), "8350e4911bbdd4f6");

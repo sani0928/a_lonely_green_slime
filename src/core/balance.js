@@ -1,4 +1,4 @@
-function deepFreeze(value) {
+export function deepFreeze(value) {
   if (value && typeof value === "object") {
     for (const child of Object.values(value)) deepFreeze(child);
     Object.freeze(value);

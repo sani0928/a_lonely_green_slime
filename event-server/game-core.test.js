@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createHash } from "node:crypto";
 
 import { EventGameCore } from "./game-core.js";
 import { createSeededRandom } from "../src/core/random.js";
@@ -130,4 +131,46 @@ test("score is awarded only when a server-owned coin reaches the player", () => 
   core.updateRewards(0.1);
   assert.equal(core.score, 20);
   assert.equal(core.coins.length, 0);
+});
+
+test("default v1 checkpoint and Django payload match master 00c5e82 byte for byte", () => {
+  const core = new EventGameCore("result-v1");
+  core.setInput({ right: true });
+  for (let i = 0; i < 150; i++) core.tick();
+  const sha256 = text => createHash("sha256").update(text).digest("hex");
+  assert.equal(sha256(core.serializeCheckpoint()), "3d81412552ef0fccc74ad7de5e7655a922cd08d70bd6d7a8fe80f921e1565b5e");
+  assert.equal(sha256(JSON.stringify(core.result())), "73359fdd09d6f5f97207a49818d4bda8927641ec75b864079c36283cd0b54f3a");
+});
+
+test("result uses raw elapsed for clear and capped snapshot precision for play_seconds", () => {
+  const core = new EventGameCore("elapsed");
+  core.score = 101;
+  for (const [elapsed, rounded, seconds, clear] of [
+    [899.994, 899.99, 899.99, false],
+    [899.995, 900, 900, false],
+    [900, 900, 900, true],
+    [3599.994, 3599.99, 3599.99, true],
+    [3599.995, 3599.99, 3599.99, true],
+    [3599.996, 3600, 3600, true],
+    [3600.05, 3600.05, 3600, true],
+  ]) {
+    core.elapsed = elapsed;
+    const state = core.snapshot();
+    assert.equal(state.elapsed, rounded);
+    assert.deepEqual(core.result(), { score: clear ? 152 : 101, is_clear: clear, play_seconds: seconds, state });
+  }
+});
+
+test("result projection always rounds and truncates in array order", () => {
+  const core = new EventGameCore("limits");
+  for (const [key, limit] of Object.entries({ enemies: 120, items: 8, coins: 180, enemyProjectiles: 80 })) {
+    core[key] = Array.from({ length: limit + 1 }, (_, id) => ({ id, x: 10.125 + id, y: 9.875 + id }));
+    const full = core.view()[key];
+    const result = core.result().state[key];
+    assert.equal(full.length, limit + 1);
+    assert.equal(full[0].x, 10.125);
+    assert.deepEqual(result.map(({ id }) => id), Array.from({ length: limit }, (_, id) => id));
+    assert.equal(result[0].x, 10);
+    assert.equal(result[0].y, 10);
+  }
 });
