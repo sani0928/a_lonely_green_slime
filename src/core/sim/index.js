@@ -1,8 +1,9 @@
-import { BALANCE, balanceHash, deepFreeze } from "../balance.js";
+import { BALANCE, S3_BALANCE, balanceHash, deepFreeze } from "../balance.js";
+import { enemySpeedFactorAt } from "../enemyRules.js";
 import { createSeededRandom } from "../rng.js";
 import { createRunState } from "../runState.js";
 import { applyUpgradeChoice } from "../upgradeRules.js";
-import { canonicalV1 } from "./canonical.js";
+import { canonicalV1, canonicalV2 } from "./canonical.js";
 import { checkpoint, decodeInput, readCheckpoint, restoreState } from "./checkpoint.js";
 import { ENGINE_VERSION } from "./compat.js";
 import { SimulationRules } from "./step.js";
@@ -21,6 +22,7 @@ export class Simulation extends SimulationRules {
   #balance;
   #hash;
   #mode;
+  #engine;
   #transition = null;
   #tick = 0;
   #endReason = null;
@@ -28,13 +30,16 @@ export class Simulation extends SimulationRules {
   #events = [];
   #seq = 0;
 
-  constructor({ seed, mode = "regular", balance = BALANCE, restored = null }) {
+  constructor({ seed, mode = "regular", engineVersion = ENGINE_VERSION,
+    balance = engineVersion === 1 ? S3_BALANCE : BALANCE, restored = null }) {
     super();
     if (mode !== "regular" && mode !== "event") throw new Error(`Unsupported simulation mode: ${mode}`);
     this.#mode = mode;
-    this.#balance = balance === BALANCE ? BALANCE : deepFreeze(structuredClone(balance));
+    if (![1, ENGINE_VERSION].includes(engineVersion)) throw new Error("Unsupported engine version");
+    this.#engine = engineVersion;
+    this.#balance = balance === BALANCE || balance === S3_BALANCE ? balance : deepFreeze(structuredClone(balance));
     this.#hash = balanceHash(this.balance);
-    const saved = restored === null ? null : readCheckpoint(restored, this.balanceHash);
+    const saved = restored === null ? null : readCheckpoint(restored, this.balanceHash, engineVersion, this.balance.TICK_HZ);
     this.random = createSeededRandom(seed, saved?.state.randomState);
     this.seed = seed;
     const runState = createRunState(this.balance);
@@ -56,15 +61,31 @@ export class Simulation extends SimulationRules {
     this.finished = false;
     this.pendingChoice = null;
     this.attackUpgradeCount = 0;
+    if (this.engineVersion === 2) this.nextShooterSpawnTick = null;
     if (saved) {
       restoreState(this, saved.state);
       this.#tick = saved.state.tick;
       this.#transition = saved.transition;
+      if (this.engineVersion === 2) {
+        this.elapsed = this.gameTick / this.balance.TICK_HZ;
+        if (restored.version === 3) {
+          this.nextShooterSpawnTick = saved.state.nextShooterSpawnTick;
+        } else {
+          // S3 stored unscaled speed. Freeze its effective value once, without
+          // consuming RNG. The first eligible spawn starts the shooter clock.
+          const factor = enemySpeedFactorAt(this.elapsed, this.balance);
+          for (const enemy of this.enemies) {
+            if (!Number.isFinite(enemy.speed)) throw new Error("Invalid event checkpoint enemy speed");
+            enemy.speed = Math.round(enemy.speed * factor);
+          }
+        }
+      }
       if (this.finished) this.#endReason = this.internalReason() ?? "wallclock";
     }
   }
 
   get mode() { return this.#mode; }
+  get engineVersion() { return this.#engine; }
   get balance() { return this.#balance; }
   get balanceHash() { return this.#hash; }
   get compatibilityTransition() { return this.#transition; }
@@ -139,11 +160,11 @@ export class Simulation extends SimulationRules {
       ...resultFromSnapshot(this.resultState(), this.elapsed, this.balance),
       end_reason: this.endReason,
       end_step_tick: this.stepTick,
-      engineVersion: ENGINE_VERSION,
+      engineVersion: this.engineVersion,
       balanceHash: this.balanceHash,
     };
   }
 
-  serialize() { return structuredClone(checkpoint(this, 2)); }
-  canonical() { return canonicalV1(this); }
+  serialize() { return structuredClone(checkpoint(this, this.engineVersion === 1 ? 2 : 3)); }
+  canonical() { return this.engineVersion === 1 ? canonicalV1(this) : canonicalV2(this); }
 }

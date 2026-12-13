@@ -3,8 +3,8 @@
     "format": 1,
     "mode": "event",
     "seed": "s1-mixed-combat",
-    "engineVersion": 1,
-    "balanceHash": "legacy-v1",
+    "engineVersion": 2,
+    "balanceHash": "a2318cfa02611187",
     "start": {
       "kind": "checkpoint",
       "checkpoint": {
@@ -48,7 +48,9 @@
             "aggro": true,
             "knockbackUntil": 400.15,
             "knockbackX": 1,
-            "knockbackY": 0
+            "knockbackY": 0,
+            "roamAngle": 0,
+            "baseAggroRadius": 260
           },
           {
             "id": 2,
@@ -62,7 +64,9 @@
             "scoreValue": 8,
             "speed": 2,
             "aggro": true,
-            "knockbackUntil": 0
+            "knockbackUntil": 0,
+            "roamAngle": 0,
+            "baseAggroRadius": 260
           },
           {
             "id": 3,
@@ -100,27 +104,27 @@
     "inputs": [],
     "commands": []
   },
-  "stopAt": 320,
-  "checkpointAt": 6,
+  "stopAt": 8320,
+  "checkpointAt": 8006,
   "expect": {
     "survived": true,
     "commands": [],
     "combat": {
       "knockback": {
         "id": 1,
-        "step": 1,
+        "step": 8001,
         "x": 1669
       },
       "shooter": {
         "id": 3,
         "projectileId": 4,
-        "firedAtStep": 2,
-        "hitAtStep": 13,
-        "coinId": 49
+        "firedAtStep": 8002,
+        "hitAtStep": 8013,
+        "coinId": 66
       },
       "fragment": {
         "id": 7,
-        "droppedAtStep": 3,
+        "droppedAtStep": 8003,
         "nextKillThreshold": 654
       },
       "spawnedEnemyTypes": [
@@ -128,11 +132,12 @@
         "grunt",
         "mite",
         "runner",
+        "shooter",
         "soldier",
         "titan"
       ]
     }
   },
-  "hash": "580bc559c7e395f26fc62e729335e7ce25d86679b2abe928fa1ef8c9b2981237",
-  "traceHash": "a579d6531ae852ea75c549d1b2b69a56a0616ed02158aa3d9e2b77b4adcf72cf"
+  "hash": "96b636c7aba5190df8c2c4049b1f318983d277982dd3dcf1f12919b0ebcf0c1c",
+  "traceHash": "76c94f36319e4d81154385670f123f0a51b943d5a17092fa57a18b77bf81c768"
 }

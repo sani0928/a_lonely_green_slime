@@ -37,3 +37,7 @@ export function canonicalV1(core) {
     randomState: core.random.getState() | 0,
   };
 }
+
+export function canonicalV2(core) {
+  return { ...canonicalV1(core), nextShooterSpawnTick: core.nextShooterSpawnTick };
+}

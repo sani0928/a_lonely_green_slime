@@ -2,9 +2,9 @@
   "record": {
     "format": 1,
     "mode": "event",
-    "seed": "s1-checkpoint-roundtrip",
-    "engineVersion": 1,
-    "balanceHash": "legacy-v1",
+    "seed": "s4a-checkpoint-roundtrip-0",
+    "engineVersion": 2,
+    "balanceHash": "a2318cfa02611187",
     "start": {
       "kind": "fresh"
     },
@@ -42,6 +42,6 @@
     "survived": true,
     "commands": []
   },
-  "hash": "7bf0676c43735fcb7819dd81eece7b84c986c9de421d9730b0dbf7f940cfd714",
-  "traceHash": "cbb4b8855a614bcd66cf6037e560b441f6b1e595db03fd6c0cbd0914978abfdb"
+  "hash": "c7dc1dca1cb6414b4cbc7e93d85f250f18e36c4d3ccdcaa8169c46e9ce5bc8da",
+  "traceHash": "06a53cb3034d110c44bef06beecc95c3f15d4a6207fd6fcb7542bf7dd7c381d7"
 }

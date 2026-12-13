@@ -2,9 +2,9 @@
   "record": {
     "format": 1,
     "mode": "event",
-    "seed": "s1-basic",
-    "engineVersion": 1,
-    "balanceHash": "legacy-v1",
+    "seed": "s4a-basic-600-3",
+    "engineVersion": 2,
+    "balanceHash": "a2318cfa02611187",
     "start": {
       "kind": "fresh"
     },
@@ -16,6 +16,6 @@
     "survived": true,
     "commands": []
   },
-  "hash": "f2babccc2e340febb0a209c1581c33b99c0b433593b07dc4959e4494e621bdd9",
-  "traceHash": "b850d3b9a47b261bfe984ecc6c4974b9cb0e2c840f1585f05d11b2e67b593726"
+  "hash": "b0d4696f36f7d8c55e86a4a48b3cdb8bbb78efc1f0df87bfce8476f325de0876",
+  "traceHash": "c9be991f952e9ceb5176ecbfa756e4a925329c94c8059ebfb131b1d0f6550a10"
 }

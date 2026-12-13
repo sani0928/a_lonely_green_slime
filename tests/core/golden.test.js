@@ -4,7 +4,7 @@ import test from "node:test";
 
 import { EventGameCore } from "../../event-server/game-core.js";
 import { ENEMY_TYPES } from "../../src/config/constants.js";
-import { CANONICAL_ENTITY_FIELDS, EXCLUDED_FIELDS, canonicalV1, hashCanonicalV1 } from "./canonical.js";
+import { CANONICAL_ENTITY_FIELDS, EXCLUDED_FIELDS, canonicalV1, canonicalV2, hashCanonicalV1 } from "./canonical.js";
 import { replayEvent, replayGolden } from "./replayHarness.js";
 
 const directory = new URL("./golden/", import.meta.url);
@@ -15,10 +15,24 @@ const fixtures = new Map(readdirSync(directory).filter((name) => name.endsWith("
 for (const [name, fixture] of fixtures) {
   test(`event golden ${name}`, () => {
     const { hash, traceHash } = replayGolden(fixture);
-    assert.equal(hash, fixture.hash, `Canonical v1 hash for ${name}`);
-    assert.equal(traceHash, fixture.traceHash, `Canonical v1 trace hash for ${name}`);
+    assert.equal(hash, fixture.hash, `Canonical v2 hash for ${name}`);
+    assert.equal(traceHash, fixture.traceHash, `Canonical v2 trace hash for ${name}`);
   });
 }
+
+test("original S3 seeds still reach 600 in S3 but die earlier under S4a", () => {
+  for (const [name, seed, deathTick] of [
+    ["basic-600.json", "s1-basic", 520],
+    ["checkpoint-roundtrip.json", "s1-checkpoint-roundtrip", 542],
+  ]) {
+    const record = { ...fixtures.get(name).record, seed };
+    const s3 = { ...record, engineVersion: 1, balanceHash: "legacy-v1" };
+    assert.equal(replayEvent(s3, { stopAt: 600 }).core.finished, false);
+    const { core } = replayEvent(record, { stopAt: deathTick });
+    assert.equal(core.endReason, "dead");
+    assert.equal(core.stepTick, deathTick);
+  }
+});
 
 test("the mixed-combat golden reaches knockback, shooter hits, tier spawns and a natural fragment drop", () => {
   const { record, stopAt, expect } = fixtures.get("mixed-combat.json");
@@ -28,8 +42,7 @@ test("the mixed-combat golden reaches knockback, shooter hits, tier spawns and a
 
   assert.equal(sample(knockback.step).enemies.find(({ id }) => id === knockback.id)?.x, knockback.x);
 
-  // The event spawner has no shooter tier entry, so its fixed checkpoint stats
-  // must be checked against the live tuning explicitly.
+  // Check the seeded shooter against live tuning independently of the spawn clock.
   const seededShooter = checkpoint.enemies.find(({ id }) => id === shooter.id);
   assert.equal(seededShooter.enemyType, "shooter");
   assert.equal(ENEMY_TYPES.shooter.score, seededShooter.scoreValue, "Mixed-combat golden shooter score");
@@ -61,9 +74,17 @@ test("the mixed-combat golden reaches knockback, shooter hits, tier spawns and a
   assert.equal(final.coins.find(({ id }) => id === shooter.coinId)?.value, seededShooter.scoreValue);
 });
 
-test("canonical v1 accounts for every checkpoint key seen during the golden replays", () => {
+test("separation golden includes the old two-cell gap at x=63 and x=128", () => {
+  const { record } = fixtures.get("separation-boundary.json");
+  const { core } = replayEvent(record, { stopAt: 1 });
+  const [left, right] = core.enemies;
+  assert.ok(left.x < 63 && right.x > 128);
+  assert.equal(left.y, right.y);
+});
+
+test("canonical v2 accounts for every checkpoint key seen during the golden replays", () => {
   const allowed = {
-    checkpoint: Object.keys(canonicalV1(new EventGameCore("schema"))),
+    checkpoint: Object.keys(canonicalV2(new EventGameCore("schema", null, 3))),
     ...CANONICAL_ENTITY_FIELDS,
   };
   const seen = Object.fromEntries(Object.keys(allowed).map((section) => [section, new Set()]));
@@ -85,7 +106,7 @@ test("canonical v1 accounts for every checkpoint key seen during the golden repl
   for (const [section, keys] of Object.entries(seen)) {
     const covered = new Set([...allowed[section], ...(EXCLUDED_FIELDS[section] ?? [])]);
     assert.deepEqual([...keys].filter((key) => !covered.has(key)).sort(), [],
-      `Checkpoint ${section} has fields outside the canonical v1 contract`);
+      `Checkpoint ${section} has fields outside the canonical v2 contract`);
   }
 });
 
@@ -95,7 +116,9 @@ test("the long replay restores a legacy v1 checkpoint above 2^53 before drawing 
   assert.equal(checkpoint.version, 1);
   assert.ok(checkpoint.randomState > 2 ** 53);
   const { core: initial } = replayEvent(record, { stopAt: 0 });
-  assert.deepEqual(JSON.parse(initial.serializeCheckpoint()), { ...checkpoint, randomState: expect.initialRandomState });
+  const legacy = new EventGameCore(record.seed, checkpoint);
+  assert.deepEqual(JSON.parse(legacy.serializeCheckpoint()), { ...checkpoint, randomState: expect.initialRandomState });
+  assert.deepEqual(canonicalV1(initial), canonicalV1(legacy));
 
   const { core: progressed } = replayEvent(record, { stopAt: 60 });
   assert.notEqual(progressed.random.getState(), expect.initialRandomState, "The simulation consumed the restored RNG");
@@ -130,13 +153,13 @@ test("internal end reasons must be reached by a core tick", () => {
   const cap = {
     ...record,
     inputs: [],
-    start: { kind: "checkpoint", checkpoint: { ...initial, elapsed: 3599.98 } },
-    endStepTick: 1,
+    start: { kind: "checkpoint", checkpoint: { ...initial, elapsed: 3599.95 } },
+    endStepTick: 72000,
     endReason: "core_cap",
   };
   assert.equal(replayEvent(cap).core.finished, true);
   assert.throws(() => replayEvent({ ...cap, endReason: "dead" }), /Internal replay end reason/);
-  assert.throws(() => replayEvent({ ...cap, endStepTick: 2 }), /Core finished at step 1/);
+  assert.throws(() => replayEvent({ ...cap, endStepTick: 72001 }), /Core finished at step 72000/);
 
   const { x, y } = initial.player;
   const dead = {
@@ -150,11 +173,11 @@ test("internal end reasons must be reached by a core tick", () => {
         nextEnemyId: 2,
       },
     },
-    endReason: "dead",
+    endReason: "dead", endStepTick: 1,
   };
   assert.equal(replayEvent(dead).core.player.hp, 0);
   assert.throws(() => replayEvent({ ...dead, endReason: "core_cap" }), /Internal replay end reason/);
-  assert.throws(() => replayEvent({ ...cap, start: { kind: "fresh" } }), /Internal replay end reason/);
+  assert.throws(() => replayEvent({ ...cap, start: { kind: "fresh" }, endStepTick: 1 }), /Internal replay end reason/);
 });
 
 test("canonical v1 preserves unrounded game state and entity order and omits view fields", () => {

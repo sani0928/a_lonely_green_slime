@@ -8,7 +8,8 @@ export function deepFreeze(value) {
 
 const clearTimeSeconds = 15 * 60;
 
-export const BALANCE = deepFreeze({
+// The read-first release must keep emitting the exact S3 balance hash on v2.
+export const S3_BALANCE = deepFreeze({
   // World
   WORLD_WIDTH: 3200,
   WORLD_HEIGHT: 3200,
@@ -339,6 +340,14 @@ export const BALANCE = deepFreeze({
   },
 });
 
+export const BALANCE = deepFreeze({
+  ...S3_BALANCE,
+  view: {
+    width: S3_BALANCE.modes.regular.logicalWidth,
+    height: S3_BALANCE.modes.regular.logicalHeight,
+  },
+});
+
 export const {
   WORLD_WIDTH,
   WORLD_HEIGHT,
@@ -453,7 +462,9 @@ function hashBalance(balance) {
 }
 
 const DEFAULT_BALANCE_HASH = hashBalance(BALANCE);
+const S3_BALANCE_HASH = hashBalance(S3_BALANCE);
 
 export function balanceHash(balance = BALANCE) {
+  if (balance === S3_BALANCE) return S3_BALANCE_HASH;
   return balance === BALANCE ? DEFAULT_BALANCE_HASH : hashBalance(balance);
 }

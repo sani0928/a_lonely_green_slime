@@ -1,0 +1,98 @@
+{
+  "record": {
+    "format": 1,
+    "mode": "event",
+    "seed": "s4a-grid",
+    "engineVersion": 2,
+    "balanceHash": "a2318cfa02611187",
+    "start": {
+      "kind": "checkpoint",
+      "checkpoint": {
+        "version": 3,
+        "elapsed": 0,
+        "score": 0,
+        "kills": 0,
+        "player": {
+          "x": 95.5,
+          "y": 1600,
+          "hp": 5,
+          "maxHp": 10,
+          "attack": 12,
+          "speed": 240,
+          "invincibleUntil": 0
+        },
+        "cells": {
+          "activeCount": 3,
+          "radius": 60,
+          "rotationSpeed": 1,
+          "angle": 0
+        },
+        "tick": 0,
+        "inputMask": 0,
+        "engineVersion": 2,
+        "balanceHash": "a2318cfa02611187",
+        "nextShooterSpawnTick": 200,
+        "enemies": [
+          {
+            "id": 1,
+            "type": "enemy",
+            "enemyType": "runner",
+            "x": 63,
+            "y": 1200,
+            "hp": 23,
+            "maxHp": 23,
+            "scoreValue": 10,
+            "speed": 80,
+            "behavior": "monsters_behavior",
+            "nextShotAt": null,
+            "preferredAngle": null,
+            "roamAngle": 6.264233456547508,
+            "aggro": true,
+            "baseAggroRadius": 290,
+            "knockbackUntil": 0
+          },
+          {
+            "id": 2,
+            "type": "enemy",
+            "enemyType": "mite",
+            "x": 128,
+            "y": 1200,
+            "hp": 17,
+            "maxHp": 17,
+            "scoreValue": 10,
+            "speed": 80,
+            "behavior": "monsters_behavior",
+            "nextShotAt": null,
+            "preferredAngle": null,
+            "roamAngle": 3.2924192530144913,
+            "aggro": true,
+            "baseAggroRadius": 238,
+            "knockbackUntil": 0
+          }
+        ],
+        "enemyProjectiles": [],
+        "cellProjectiles": [],
+        "coins": [],
+        "items": [],
+        "nextEnemyId": 3,
+        "nextEntityId": 3,
+        "nextItemKillThreshold": 20,
+        "spawnAccumulator": 0,
+        "finished": false,
+        "pendingChoice": null,
+        "attackUpgradeCount": 0,
+        "randomState": 617558802
+      }
+    },
+    "inputs": [],
+    "commands": []
+  },
+  "stopAt": 10,
+  "checkpointAt": 1,
+  "expect": {
+    "survived": true,
+    "commands": []
+  },
+  "hash": "ba9a0d67e29a9163c3910265f28863a43c30a4d46239b8f2cb2a8762b4c40d1b",
+  "traceHash": "24a6fa0997c87d9577667e90810789eb7a100045dc02ca44ef64715c793256dc"
+}

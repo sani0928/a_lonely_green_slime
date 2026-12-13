@@ -1,3 +1,4 @@
+import { TICK_HZ } from "../balance.js";
 import { ENGINE_VERSION, checkCompatibility } from "./compat.js";
 
 export function inputMask(input) {
@@ -11,7 +12,8 @@ export function decodeInput(mask) {
 
 // The server stringifies this projection synchronously before handing bytes to gzip.
 export function checkpoint(sim, version) {
-  if (version !== 1 && version !== 2) throw new Error(`Unsupported event checkpoint version: ${version}`);
+  if (![1, 2, 3].includes(version)) throw new Error(`Unsupported event checkpoint version: ${version}`);
+  if ((version === 3) !== (sim.engineVersion === 2)) throw new Error("Cannot discard or invent shooter schedule");
   return {
     version,
     elapsed: sim.elapsed,
@@ -22,8 +24,9 @@ export function checkpoint(sim, version) {
     ...(version === 1 ? { input: sim.input } : {
       tick: sim.stepTick,
       inputMask: inputMask(sim.input),
-      engineVersion: ENGINE_VERSION,
+      engineVersion: sim.engineVersion,
       balanceHash: sim.balanceHash,
+      ...(version === 3 ? { nextShooterSpawnTick: sim.nextShooterSpawnTick } : {}),
     }),
     enemies: sim.enemies,
     enemyProjectiles: sim.enemyProjectiles,
@@ -105,22 +108,31 @@ function validateV2State(state) {
   }
 }
 
-export function readCheckpoint(saved, currentHash) {
-  if (saved.version !== 1 && saved.version !== 2) throw new Error(`Unsupported event checkpoint version: ${saved.version}`);
+export function readCheckpoint(saved, currentHash, target = ENGINE_VERSION, tickHz = TICK_HZ) {
+  if (![1, 2, 3].includes(saved.version)) throw new Error(`Unsupported event checkpoint version: ${saved.version}`);
   if (!Number.isFinite(saved.randomState) || !Number.isFinite(saved.spawnAccumulator) || saved.spawnAccumulator < 0 ||
       !Number.isSafeInteger(saved.nextEnemyId) || saved.nextEnemyId < 1 ||
       !Number.isSafeInteger(saved.nextEntityId) || saved.nextEntityId < 1 ||
       !Number.isFinite(saved.elapsed) || saved.elapsed < 0) {
     throw new Error("Invalid event checkpoint counters or random state");
   }
-  if (saved.version === 2) validateV2State(saved);
+  if (saved.version >= 2) validateV2State(saved);
+  if (saved.version === 3) {
+    if (saved.elapsed !== saved.tick / tickHz || (saved.nextShooterSpawnTick !== null &&
+        (!Number.isSafeInteger(saved.nextShooterSpawnTick) || saved.nextShooterSpawnTick < 0))) {
+      throw new Error("Invalid event checkpoint clock or shooter schedule");
+    }
+  }
   const state = saved.version === 1 ? migrateV1(saved) : saved;
   if (!Number.isSafeInteger(state.tick) || state.tick < 0 ||
       !Number.isInteger(state.inputMask) || state.inputMask < 0 || state.inputMask > 15 ||
       state.randomState !== (state.randomState | 0)) {
     throw new Error("Invalid event checkpoint tick, input or random state");
   }
-  return { state, transition: checkCompatibility(state, currentHash) };
+  if (state.engineVersion !== (saved.version === 3 ? 2 : 1)) {
+    throw new Error("Incompatible event checkpoint engine and format");
+  }
+  return { state, transition: checkCompatibility(state, currentHash, target) };
 }
 
 export function restoreState(sim, state) {

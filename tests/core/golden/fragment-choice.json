@@ -3,8 +3,8 @@
     "format": 1,
     "mode": "event",
     "seed": "s1-choice",
-    "engineVersion": 1,
-    "balanceHash": "legacy-v1",
+    "engineVersion": 2,
+    "balanceHash": "a2318cfa02611187",
     "start": {
       "kind": "checkpoint",
       "checkpoint": {
@@ -98,6 +98,6 @@
       }
     ]
   },
-  "hash": "81d9bc0836e7e8b1a00c9778e161505f72d8c0466cda439e67dab47caeb1c7a9",
-  "traceHash": "87ffbb6f36e758263cd7aeb2c382a4c83a5d232c2214e22a45ebe808288fd94b"
+  "hash": "ed2ef90c7889aac0839573110d49f4a66389f6f19702081a4e38576669be48cf",
+  "traceHash": "51cbda475d0870bc5a4a07c0b1a47071e2edb7156cb384c3312621814037e97b"
 }
