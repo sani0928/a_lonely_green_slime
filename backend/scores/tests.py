@@ -1,9 +1,26 @@
+import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+from secrets import token_urlsafe
+from threading import Barrier, Event
 from unittest.mock import patch
+from uuid import uuid4
 
-from django.test import TestCase
+from django.contrib.auth import get_user_model
+from django.core.cache import caches
+from django.core.exceptions import ImproperlyConfigured
+from django.db import OperationalError, connection
+from django.test import Client, TestCase, TransactionTestCase, override_settings
+from django.utils import timezone as django_timezone
 
-from .models import Score, ScoreAttempt
+from players.authentication import CREDENTIAL_COOKIE, hash_secret
+from players.models import Player, PlayerCredential
+from playlogs.models import PlayLog
+
+from .models import Score, ScoreAttempt, ScoreRun
+from .services import MAX_SUBMISSION_BYTES, update_player_best
+from .views import ScoreRunIssueThrottle, ScoreRunSubmitThrottle
 
 
 SCORES_URL = "/api/scores/"
@@ -295,3 +312,668 @@ class ScoreLeaderboardTests(TestCase):
                     self.get_leaderboard(limit=limit),
                     [{"nickname": "Slime", "score": 150, "play_seconds": None}],
                 )
+
+
+RUNS_URL = "/api/scores/runs/"
+PLAYLOGS_URL = "/api/playlogs/"
+FRONTEND_ORIGIN = "https://front.ranking.test"
+
+
+def submission_url(run_id):
+    return f"{RUNS_URL}{run_id}/submit/"
+
+
+def score_submission(run_id, score=120, /, **fields):
+    return {
+        "run_id": str(run_id),
+        "score": score,
+        "base_score": score,
+        "play_seconds": 30.5,
+        "is_clear": False,
+        "client_version": "0.9.6",
+        **fields,
+    }
+
+
+def create_device(player, *, expired=False):
+    secret = token_urlsafe(32)
+    now = django_timezone.now()
+    credential = PlayerCredential.objects.create(
+        player=player, secret_hash=hash_secret(secret), last_used_at=now,
+        expires_at=now + (timedelta(days=-1) if expired else timedelta(days=180)),
+    )
+    return credential, f"{credential.pk}.{secret}"
+
+
+def create_run(credential, *, expired=False):
+    end = django_timezone.now() + (timedelta(seconds=-1) if expired else timedelta(hours=6))
+    return ScoreRun.objects.create(
+        player=credential.player,
+        credential=credential,
+        issued_at=end - timedelta(hours=6),
+        expires_at=end,
+    )
+
+
+RUN_API_SETTINGS = dict(
+    CSRF_TRUSTED_ORIGINS=[FRONTEND_ORIGIN],
+    SCORES_NEW_PATH_ENABLED=True,
+    SCORES_LEGACY_WRITES=True,
+    SCORES_WRITES_PAUSED=False,
+    SCORES_MIN_CLIENT_VERSION="0.0.0",
+    CACHES={
+        "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"},
+        "player_throttles": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "score-run-tests",
+        },
+    },
+)
+
+
+@override_settings(**RUN_API_SETTINGS)
+class ScoreRunApiTests(TestCase):
+    def setUp(self):
+        caches["player_throttles"].clear()
+        self.player = Player.objects.create(public_tag="SCORE1", display_name="Slime")
+        self.credential, self.cookie = create_device(self.player)
+        self.browser = Client(enforce_csrf_checks=True, HTTP_ORIGIN=FRONTEND_ORIGIN)
+        self.csrf = self.browser.get("/api/players/csrf/", secure=True).json()["csrf_token"]
+        self.browser.cookies[CREDENTIAL_COOKIE] = self.cookie
+
+    def post(self, path, payload, **headers):
+        return self.browser.post(
+            path,
+            payload,
+            content_type="application/json",
+            secure=True,
+            **headers,
+        )
+
+    def submit(self, run, payload=None):
+        return self.post(
+            submission_url(run.pk),
+            score_submission(run.pk) if payload is None else payload,
+            HTTP_X_CSRFTOKEN=self.csrf,
+        )
+
+    def test_run_issuance_stores_owning_device_and_six_hour_expiry(self):
+        before = django_timezone.now()
+        response = self.post(RUNS_URL, {}, HTTP_X_CSRFTOKEN=self.csrf)
+
+        self.assertEqual(response.status_code, 201)
+        run = ScoreRun.objects.get()
+        self.assertEqual(response.json()["run_id"], str(run.pk))
+        self.assertEqual(response.json()["expires_at"], run.expires_at.isoformat().replace("+00:00", "Z"))
+        self.assertEqual((run.player_id, run.credential_id), (self.player.pk, self.credential.pk))
+        self.assertEqual(run.status, ScoreRun.Status.ISSUED)
+        self.assertGreaterEqual(run.issued_at, before)
+        self.assertEqual(run.expires_at - run.issued_at, timedelta(hours=6))
+        self.assertFalse(ScoreAttempt.objects.exists())
+
+    def test_new_paths_gate_flags_then_csrf_then_credentials_without_fallback(self):
+        run = create_run(self.credential)
+        _, expired_cookie = create_device(self.player, expired=True)
+        cookies = {
+            "credential_missing": None,
+            "credential_invalid": f"{self.credential.pk}.{'!' * 43}",
+            "credential_expired": expired_cookie,
+            None: self.cookie,
+        }
+        for path, payload in ((RUNS_URL, {}), (submission_url(run.pk), score_submission(run.pk))):
+            for legacy in (False, True):
+                for enabled in (False, True):
+                    with self.settings(SCORES_LEGACY_WRITES=legacy, SCORES_NEW_PATH_ENABLED=enabled):
+                        for token in (None, "A" * 64, self.csrf):
+                            for auth_error, cookie in cookies.items():
+                                caches["player_throttles"].clear()
+                                if cookie is None:
+                                    self.browser.cookies.pop(CREDENTIAL_COOKIE, None)
+                                else:
+                                    self.browser.cookies[CREDENTIAL_COOKIE] = cookie
+                                headers = {} if token is None else {"HTTP_X_CSRFTOKEN": token}
+                                with self.subTest(
+                                    path=path, legacy=legacy, enabled=enabled,
+                                    token=token == self.csrf, auth_error=auth_error,
+                                ):
+                                    response = self.post(path, payload, **headers)
+                                    if not enabled:
+                                        expected = 404, "not_found"
+                                    elif token != self.csrf:
+                                        expected = 403, "csrf_failed"
+                                    elif auth_error:
+                                        expected = 401, auth_error
+                                        self.assertEqual(response["WWW-Authenticate"], "Player")
+                                    else:
+                                        expected = 201, None
+                                    self.assertEqual((response.status_code, response.json().get("code")), expected)
+
+        self.assertEqual(ScoreRun.objects.count(), 3)
+        self.assertEqual(ScoreAttempt.objects.get().run_id, run.pk)
+        self.assertEqual(Score.objects.get().player_id, self.player.pk)
+
+    def test_legacy_score_submission_ignores_cookie_csrf_and_run_fields(self):
+        run = create_run(self.credential)
+        new_best = Score.objects.create(player=self.player, nickname="Slime", score=40)
+        for enabled in (False, True):
+            with self.settings(SCORES_NEW_PATH_ENABLED=enabled):
+                response = self.post(SCORES_URL, {"nickname": "Slime", "score": 75, "run_id": str(run.pk)})
+            self.assertIn(response.status_code, (200, 201))
+        self.browser.cookies.pop(CREDENTIAL_COOKIE)
+        self.assertEqual(self.post(SCORES_URL, {"nickname": "Other legacy", "score": 10}).status_code, 201)
+
+        new_best.refresh_from_db()
+        run.refresh_from_db()
+        self.assertEqual(new_best.score, 40)
+        self.assertEqual(run.status, ScoreRun.Status.ISSUED)
+        self.assertEqual(Score.objects.get(nickname="Slime", player__isnull=True).score, 75)
+        self.assertEqual(
+            ScoreAttempt.objects.filter(run__isnull=True, player__isnull=True, status="accepted").count(),
+            3,
+        )
+
+    def test_legacy_paths_ignore_session_player_and_csrf_under_both_feature_flags(self):
+        self.browser.force_login(get_user_model().objects.create_user(username="legacy-session"))
+        paths = (
+            (SCORES_URL, {"nickname": "Legacy", "score": 10}),
+            (PLAYLOGS_URL, {"anonymous_id": "anon", "run_id": "old"}),
+        )
+        for enabled in (False, True):
+            for legacy in (False, True):
+                with self.settings(SCORES_NEW_PATH_ENABLED=enabled, SCORES_LEGACY_WRITES=legacy):
+                    for cookie in (None, "invalid", self.cookie):
+                        self.browser.cookies.pop(CREDENTIAL_COOKIE, None)
+                        if cookie:
+                            self.browser.cookies[CREDENTIAL_COOKIE] = cookie
+                        for token in (None, "A" * 64, self.csrf):
+                            headers = {} if token is None else {"HTTP_X_CSRFTOKEN": token}
+                            for path, payload in paths:
+                                with self.subTest(path=path, enabled=enabled, legacy=legacy):
+                                    response = self.post(path, payload, **headers)
+                                    if legacy:
+                                        self.assertIn(response.status_code, (200, 201))
+                                    else:
+                                        self.assertEqual(response.status_code, 410)
+                                        self.assertEqual(response.json(), {"code": "legacy_closed"})
+                                    self.assertNotIn(CREDENTIAL_COOKIE, response.cookies)
+        self.assertEqual(ScoreAttempt.objects.count(), 18)
+        self.assertIsNone(Score.objects.get().player_id)
+        self.assertIsNone(PlayLog.objects.get().score_run_id)
+
+    @override_settings(SCORES_LEGACY_WRITES=False)
+    def test_legacy_write_flag_closes_only_legacy_paths(self):
+        for path in (SCORES_URL, PLAYLOGS_URL):
+            response = self.post(path, {})
+            self.assertEqual(response.status_code, 410)
+            self.assertEqual(response.json(), {"code": "legacy_closed"})
+        self.assertEqual(self.post(RUNS_URL, {}, HTTP_X_CSRFTOKEN=self.csrf).status_code, 201)
+        self.assertFalse(ScoreAttempt.objects.exists())
+        self.assertFalse(PlayLog.objects.exists())
+
+    @override_settings(SCORES_WRITES_PAUSED=True, SCORES_LEGACY_WRITES=False, SCORES_NEW_PATH_ENABLED=False)
+    def test_pause_has_priority_for_ranking_writes_and_keeps_reads(self):
+        run = create_run(self.credential)
+        previous_use = django_timezone.now() - timedelta(days=2)
+        PlayerCredential.objects.update(last_used_at=previous_use)
+        for path in (SCORES_URL, PLAYLOGS_URL, "/api/players/", RUNS_URL, submission_url(run.pk)):
+            with self.subTest(path=path):
+                response = self.post(path, {})
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.json(), {"code": "writes_paused"})
+        rename = self.browser.patch("/api/players/me/", {}, content_type="application/json", secure=True)
+        self.assertEqual(rename.status_code, 503)
+        self.assertEqual(rename.json(), {"code": "writes_paused"})
+        revoke = self.browser.delete("/api/players/me/credential", secure=True, HTTP_X_CSRFTOKEN=self.csrf)
+        self.assertEqual((revoke.status_code, revoke.json()), (503, {"code": "writes_paused"}))
+        self.assertEqual(self.browser.get(SCORES_URL, secure=True).status_code, 200)
+        me = self.browser.get("/api/players/me/", secure=True)
+        self.assertEqual(me.status_code, 200)
+        self.assertNotIn(CREDENTIAL_COOKIE, me.cookies)
+        self.credential.refresh_from_db()
+        self.assertEqual(self.credential.last_used_at, previous_use)
+        self.assertIsNone(self.credential.revoked_at)
+        self.assertEqual(ScoreRun.objects.get().status, ScoreRun.Status.ISSUED)
+        self.assertFalse(ScoreAttempt.objects.exists())
+        self.assertFalse(PlayLog.objects.exists())
+
+    def test_untrusted_origin_cannot_issue_or_submit_even_with_valid_cookie_and_token(self):
+        run = create_run(self.credential)
+        for path, payload in ((RUNS_URL, {}), (submission_url(run.pk), score_submission(run.pk))):
+            response = self.post(
+                path, payload, HTTP_X_CSRFTOKEN=self.csrf, HTTP_ORIGIN="https://outside.ranking.test"
+            )
+            self.assertEqual(response.status_code, 403)
+            self.assertEqual(response.json(), {"code": "csrf_failed"})
+        self.assertEqual(ScoreRun.objects.get().status, ScoreRun.Status.ISSUED)
+        self.assertFalse(ScoreAttempt.objects.exists())
+
+    def test_invalid_submission_shapes_do_not_consume_the_run(self):
+        run = create_run(self.credential)
+        for changes in (
+            {"run_id": str(uuid4())}, {"run_id": None}, {"score": "120"}, {"score": True},
+            {"score": 3.0}, {"score": -1}, {"score": 2**31}, {"base_score": 2**31},
+            {"base_score": "120"}, {"is_clear": 0}, {"play_seconds": -1}, {"play_seconds": True},
+            {"play_seconds": "1.5"}, {"play_seconds": float("inf")}, {"play_seconds": float("nan")},
+            {"play_seconds": 10**309}, {"client_version": "broken"},
+        ):
+            with self.subTest(changes=changes):
+                caches["player_throttles"].clear()
+                response = self.submit(run, score_submission(run.pk, **changes))
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json(), {"code": "invalid_body"})
+        raw = json.dumps(score_submission(run.pk)).encode()
+        oversized = raw.ljust(MAX_SUBMISSION_BYTES + 1, b" ")
+        for body in (b"{", b"[]", b"{}", oversized):
+            with self.subTest(body_length=len(body)):
+                caches["player_throttles"].clear()
+                response = self.submit(run, body)
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.json(), {"code": "invalid_body"})
+        run.refresh_from_db()
+        self.assertEqual(run.status, ScoreRun.Status.ISSUED)
+        self.assertIsNone(run.receipt_body)
+        self.assertFalse(ScoreAttempt.objects.exists())
+        self.assertFalse(Score.objects.exists())
+        self.assertEqual(self.submit(run, raw.ljust(MAX_SUBMISSION_BYTES, b" ")).status_code, 201)
+
+    @override_settings(SCORES_MIN_CLIENT_VERSION="0.9.9")
+    def test_minimum_client_version_uses_numeric_order_without_consuming_outdated_submissions(self):
+        run = create_run(self.credential)
+        old_version = self.submit(run, score_submission(run.pk, client_version="0.9.8"))
+        self.assertEqual((old_version.status_code, old_version.json()), (400, {"code": "client_outdated"}))
+        self.assertEqual(self.submit(run, score_submission(run.pk, client_version="0.9.10")).status_code, 201)
+        self.assertEqual(ScoreRun.objects.get().client_version, "0.9.10")
+
+    def test_absent_and_foreign_run_return_the_same_404(self):
+        other = Player.objects.create(public_tag="SCORE2")
+        credential, _ = create_device(other)
+        foreign_run = create_run(credential)
+        for run_id in (uuid4(), foreign_run.pk):
+            response = self.post(
+                submission_url(run_id), score_submission(run_id), HTTP_X_CSRFTOKEN=self.csrf
+            )
+            self.assertEqual((response.status_code, response.json()), (404, {"code": "run_not_found"}))
+        self.assertEqual(ScoreRun.objects.get().status, ScoreRun.Status.ISSUED)
+        self.assertFalse(ScoreAttempt.objects.exists())
+
+    def test_expired_run_persists_410_receipt_and_never_creates_a_score(self):
+        run = create_run(self.credential, expired=True)
+        expired = self.submit(run)
+        self.assertEqual(expired.status_code, 410)
+        self.assertEqual(expired.json()["code"], "run_expired")
+        self.assertEqual(expired.json()["run_status"], "rejected")
+        self.assertIsNone(expired.json()["status"])
+        run.refresh_from_db()
+        self.assertEqual(run.status, ScoreRun.Status.REJECTED)
+        self.assertEqual(run.reason_code, "expired")
+        self.assertEqual(run.receipt_status, 410)
+        self.assertEqual(run.receipt_body, expired.json())
+        self.assertEqual(self.submit(run).json(), expired.json())
+        self.assertEqual(self.submit(run).status_code, 410)
+        self.assertEqual(self.submit(run, score_submission(run.pk, 100)).status_code, 409)
+        self.assertFalse(Score.objects.exists())
+        self.assertFalse(ScoreAttempt.objects.exists())
+
+    def test_replay_after_response_loss_returns_original_receipt_and_skips_playlog(self):
+        run = create_run(self.credential)
+        payload = score_submission(run.pk, playlog={"kills_total": 1})
+        first = self.submit(run, payload)
+        expected = {
+            "player_id": str(self.player.pk), "public_tag": "SCORE1", "nickname": "Slime",
+            "display_name": "Slime", "score": 120, "status": "created", "run_status": "accepted",
+        }
+        self.assertEqual((first.status_code, first.json()), (201, expected))
+        run.refresh_from_db()
+        self.assertEqual((run.receipt_status, run.receipt_body), (201, expected))
+        canonical = (
+            '{"base_score":120,"client_version":"0.9.6","is_clear":false,'
+            '"play_seconds":30.5,"run_id":"' + str(run.pk) + '","score":120}'
+        )
+        self.assertEqual(run.request_digest, sha256(canonical.encode()).hexdigest())
+        attempt = ScoreAttempt.objects.get()
+        best = Score.objects.get()
+        self.assertEqual((attempt.player_id, attempt.run_id, attempt.status), (self.player.pk, run.pk, "accepted"))
+        self.assertEqual((attempt.nickname, attempt.score, attempt.play_seconds), ("Slime", 120, 30.5))
+        self.assertEqual((best.player_id, best.nickname, best.score), (self.player.pk, "Slime", 120))
+
+        higher = create_run(self.credential)
+        updated = self.submit(higher, score_submission(higher.pk, 300))
+        self.assertEqual((updated.status_code, updated.json()["status"]), (200, "updated"))
+        changed_order = dict(reversed(list(payload.items())))
+        changed_order["playlog"] = {"kills_total": 500}
+        replay = self.submit(run, changed_order)
+        self.assertEqual((replay.status_code, replay.json()), (201, expected))
+        self.assertEqual(self.submit(run, score_submission(run.pk, 121)).status_code, 409)
+        self.assertFalse(PlayLog.objects.exists())
+        self.assertEqual(ScoreAttempt.objects.count(), 2)
+
+    def test_kept_score_updates_activity_but_keeps_the_best_and_captures_current_name(self):
+        best = Score.objects.create(player=self.player, nickname="Old", score=250)
+        before = best.last_played_at
+        Player.objects.filter(pk=self.player.pk).update(display_name="New Slime")
+        run = create_run(self.credential)
+
+        response = self.submit(run, score_submission(run.pk, 80))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual((response.json()["status"], response.json()["score"]), ("kept", 250))
+        self.assertEqual(response.json()["nickname"], "New Slime")
+        self.assertEqual(ScoreAttempt.objects.get().nickname, "New Slime")
+        best.refresh_from_db()
+        self.assertEqual(best.score, 250)
+        self.assertGreaterEqual(best.last_played_at, before)
+
+    def test_replay_reports_current_run_status_and_preserves_other_receipt_fields(self):
+        run = create_run(self.credential)
+        first = self.submit(run)
+        ScoreRun.objects.filter(pk=run.pk).update(status=ScoreRun.Status.REJECTED, reason_code="manual")
+
+        replay = self.submit(run)
+
+        self.assertEqual((replay.status_code, replay.json()), (201, {**first.json(), "run_status": "rejected"}))
+        run.refresh_from_db()
+        self.assertEqual(run.reason_code, "manual")
+        self.assertEqual(run.receipt_body, first.json())
+
+    def test_replay_keeps_receipt_after_minimum_client_version_increases(self):
+        run = create_run(self.credential)
+        first = self.submit(run)
+
+        with self.settings(SCORES_MIN_CLIENT_VERSION="1.0.0"):
+            replay = self.submit(run)
+            outdated = self.submit(create_run(self.credential))
+
+        self.assertEqual((replay.status_code, replay.json()), (201, first.json()))
+        self.assertEqual((outdated.status_code, outdated.json()), (400, {"code": "client_outdated"}))
+
+    def test_invalid_minimum_version_only_blocks_new_owned_submissions(self):
+        run = create_run(self.credential)
+        first = self.submit(run)
+        self.assertEqual(first.status_code, 201)
+        other, _ = create_device(Player.objects.create(public_tag="SCORE2"))
+        foreign = create_run(other)
+        fresh = create_run(self.credential)
+
+        with self.settings(SCORES_MIN_CLIENT_VERSION="broken"):
+            with self.subTest("replay"):
+                replay = self.submit(run)
+                self.assertEqual((replay.status_code, replay.json()), (201, first.json()))
+            with self.subTest("conflict"):
+                conflict = self.submit(run, score_submission(run.pk, 121))
+                self.assertEqual((conflict.status_code, conflict.json()), (409, {"code": "run_already_submitted"}))
+            for run_id in (foreign.pk, uuid4()):
+                with self.subTest(run_id=run_id):
+                    response = self.post(
+                        submission_url(run_id), score_submission(run_id), HTTP_X_CSRFTOKEN=self.csrf
+                    )
+                    self.assertEqual((response.status_code, response.json()), (404, {"code": "run_not_found"}))
+            with self.assertRaisesMessage(ImproperlyConfigured, "SCORES_MIN_CLIENT_VERSION"):
+                self.submit(fresh)
+
+        fresh.refresh_from_db()
+        self.assertEqual(fresh.status, ScoreRun.Status.ISSUED)
+        self.assertIsNone(fresh.receipt_body)
+        self.assertEqual(ScoreAttempt.objects.get().run_id, run.pk)
+
+    def test_replay_after_a_day_does_not_refresh_but_fresh_submission_does(self):
+        run = create_run(self.credential)
+        first = self.submit(run)
+        self.assertEqual(first.status_code, 201)
+        before = PlayerCredential.objects.values().get()
+        player_before = Player.objects.values().get()
+        later = before["last_used_at"] + timedelta(days=1)
+        with patch("django.utils.timezone.now", return_value=later):
+            replay = self.submit(run)
+            self.assertEqual((replay.status_code, replay.json()), (201, first.json()))
+            self.assertNotIn(CREDENTIAL_COOKIE, replay.cookies)
+            self.assertEqual(PlayerCredential.objects.values().get(), before)
+            self.assertEqual(Player.objects.values().get(), player_before)
+            fresh = self.submit(create_run(self.credential))
+        self.assertEqual(fresh.status_code, 200)
+        self.assertEqual(fresh.cookies[CREDENTIAL_COOKIE].value, self.cookie)
+        self.assertEqual(Player.objects.get().last_seen_at, later)
+        credential = PlayerCredential.objects.get()
+        self.assertEqual(credential.last_used_at, later)
+        self.assertEqual(credential.expires_at, later + timedelta(days=180))
+
+    def test_claim_database_errors_propagate_without_a_receipt(self):
+        run = create_run(self.credential)
+
+        def fail_claim(execute, sql, params, many, context):
+            if sql.startswith('UPDATE "scores_scorerun" SET "status"'):
+                raise OperationalError("disk I/O error")
+            return execute(sql, params, many, context)
+
+        with connection.execute_wrapper(fail_claim):
+            with self.assertRaisesMessage(OperationalError, "disk I/O error"):
+                self.submit(run)
+        run.refresh_from_db()
+        self.assertEqual(run.status, ScoreRun.Status.ISSUED)
+        self.assertIsNone(run.receipt_status)
+        self.assertFalse(ScoreAttempt.objects.exists())
+        self.assertFalse(Score.objects.exists())
+
+    def test_write_exception_rolls_back_claim_attempt_and_best_and_allows_same_request_retry(self):
+        run = create_run(self.credential)
+
+        def fail_after_best_write(*args):
+            update_player_best(*args)
+            raise RuntimeError("storage failure")
+
+        with patch("scores.services.update_player_best", side_effect=fail_after_best_write):
+            with self.assertRaisesMessage(RuntimeError, "storage failure"):
+                self.submit(run)
+        run.refresh_from_db()
+        self.assertEqual((run.status, run.request_digest), (ScoreRun.Status.ISSUED, ""))
+        self.assertIsNone(run.receipt_body)
+        self.assertFalse(ScoreAttempt.objects.exists())
+        self.assertFalse(Score.objects.exists())
+        retry = self.submit(run)
+        self.assertEqual((retry.status_code, retry.json()["status"]), (201, "created"))
+
+    @patch.object(ScoreRunIssueThrottle, "rate", "1/minute", create=True)
+    @patch.object(ScoreRunSubmitThrottle, "rate", "1/minute", create=True)
+    def test_issue_and_submit_throttle_by_player_in_separate_buckets(self):
+        issued = self.post(RUNS_URL, {}, HTTP_X_CSRFTOKEN=self.csrf)
+        self.assertEqual(issued.status_code, 201)
+        _, another_cookie = create_device(self.player)
+        self.browser.cookies[CREDENTIAL_COOKIE] = another_cookie
+        throttled = self.post(RUNS_URL, {}, HTTP_X_CSRFTOKEN=self.csrf)
+        self.assertEqual((throttled.status_code, throttled.json()), (429, {"code": "throttled"}))
+        self.assertGreater(int(throttled["Retry-After"]), 0)
+
+        self.assertEqual(self.submit(ScoreRun.objects.get()).status_code, 201)
+        other_run = create_run(self.credential)
+        throttled = self.submit(other_run)
+        self.assertEqual((throttled.status_code, throttled.json()), (429, {"code": "throttled"}))
+        self.assertGreater(int(throttled["Retry-After"]), 0)
+        other_player = Player.objects.create(public_tag="SCORE2")
+        _, other_cookie = create_device(other_player)
+        self.browser.cookies[CREDENTIAL_COOKIE] = other_cookie
+        self.assertEqual(self.post(RUNS_URL, {}, HTTP_X_CSRFTOKEN=self.csrf).status_code, 201)
+
+
+class ScoreVisibilityAndPlayLogTests(TestCase):
+    def test_leaderboard_filters_legacy_and_new_attempts_before_nickname_deduplication(self):
+        legacy = Player.objects.create(public_tag="OLDONE", is_legacy=True)
+        banned_legacy = Player.objects.create(public_tag="OLDTWO", is_legacy=True, is_banned=True)
+        new = Player.objects.create(public_tag="NEWONE")
+        banned = Player.objects.create(public_tag="NEWTWO", is_banned=True)
+        credential, _ = create_device(new)
+        banned_credential, _ = create_device(banned)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO scores_scoreattempt (nickname, score, played_at) VALUES (%s, %s, %s)",
+                ["Old process", 10, django_timezone.now()],
+            )
+        ScoreAttempt.objects.create(nickname="Compat", score=20, status="accepted")
+        ScoreAttempt.objects.create(player=legacy, nickname="Backfilled", score=30)
+        ScoreAttempt.objects.create(player=banned_legacy, nickname="Banned old", score=1000)
+        ScoreAttempt.objects.create(player=banned_legacy, nickname="Banned compat", score=999, status="accepted")
+        ScoreAttempt.objects.create(player=new, run=create_run(credential), nickname="New", score=40, status="accepted")
+        ScoreAttempt.objects.create(player=new, run=create_run(credential), nickname="New", score=998, status="flagged")
+        ScoreAttempt.objects.create(player=new, run=create_run(credential), nickname="Pending", score=997)
+        ScoreAttempt.objects.create(
+            player=banned, run=create_run(banned_credential), nickname="Banned new", score=996, status="accepted"
+        )
+
+        response = self.client.get(SCORES_URL)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [(row["nickname"], row["score"]) for row in response.json()],
+            [("New", 40), ("Backfilled", 30), ("Compat", 20), ("Old process", 10)],
+        )
+
+    def test_legacy_log_rejects_reserved_keys_and_can_coexist_with_new_logs(self):
+        player = Player.objects.create(public_tag="LOG001")
+        credential, _ = create_device(player)
+        run = create_run(credential)
+        new_log = PlayLog.objects.create(
+            player=player, score_run=run, anonymous_id=f"player:{player.pk}",
+            run_id=f"srun:{run.pk}", final_score=100,
+        )
+        for anonymous_id, run_id in (
+            (new_log.anonymous_id, new_log.run_id),
+            (f" {new_log.anonymous_id} ", "legacy-run"),
+            ("legacy-player", new_log.run_id),
+        ):
+            response = self.client.post(
+                PLAYLOGS_URL, {"anonymous_id": anonymous_id, "run_id": run_id, "final_score": 0},
+                content_type="application/json",
+            )
+            self.assertEqual((response.status_code, response.json()), (400, {"code": "reserved_playlog_id"}))
+
+        legacy_payload = {"anonymous_id": "legacy-player", "run_id": "legacy-run", "final_score": 30}
+        self.assertEqual(self.client.post(PLAYLOGS_URL, legacy_payload, content_type="application/json").status_code, 201)
+        legacy_payload["final_score"] = 80
+        self.assertEqual(self.client.post(PLAYLOGS_URL, legacy_payload, content_type="application/json").status_code, 200)
+        self.assertEqual(PlayLog.objects.get(score_run__isnull=True).final_score, 80)
+        new_log.refresh_from_db()
+        self.assertEqual(new_log.final_score, 100)
+        self.assertEqual(PlayLog.objects.count(), 2)
+
+    def test_legacy_unreserved_keys_cannot_overwrite_a_run_linked_log(self):
+        player = Player.objects.create(public_tag="LOG002")
+        credential, _ = create_device(player)
+        log = PlayLog.objects.create(
+            player=player, score_run=create_run(credential),
+            anonymous_id="nonreserved", run_id="nonreserved", final_score=150,
+        )
+        update = self.client.post(
+            PLAYLOGS_URL, {"anonymous_id": log.anonymous_id, "run_id": log.run_id, "final_score": 5},
+            content_type="application/json",
+        )
+        self.assertEqual((update.status_code, update.json()), (409, {"code": "playlog_conflict"}))
+        log.refresh_from_db()
+        self.assertEqual(log.final_score, 150)
+        self.assertEqual(PlayLog.objects.count(), 1)
+
+
+@override_settings(**RUN_API_SETTINGS)
+class ConcurrentScoreRunTests(TransactionTestCase):
+    def setUp(self):
+        if connection.vendor == "sqlite" and connection.is_in_memory_db():
+            self.skipTest("Set SQLITE_TEST_NAME to a temporary SQLite file to test writer contention.")
+        caches["player_throttles"].clear()
+        self.player = Player.objects.create(public_tag="RACE01")
+        self.credential, self.cookie = create_device(self.player)
+
+    def parallel_submit(self, requests, *, synchronize_at=None):
+        # SQLite has one writer. Both requests must synchronize before either claims a run.
+        if not synchronize_at or connection.vendor == "sqlite":
+            synchronize_at = 'UPDATE "scores_scorerun" SET "status"'
+        synchronized = Event()
+        barrier = Barrier(2, action=synchronized.set, timeout=10)
+
+        def synchronize(execute, sql, params, many, context):
+            if sql.startswith(synchronize_at):
+                barrier.wait()
+            return execute(sql, params, many, context)
+
+        def submit(request):
+            run, score = request
+            try:
+                browser = Client(
+                    enforce_csrf_checks=True, raise_request_exception=False, HTTP_ORIGIN=FRONTEND_ORIGIN
+                )
+                csrf = browser.get("/api/players/csrf/", secure=True).json()["csrf_token"]
+                browser.cookies[CREDENTIAL_COOKIE] = self.cookie
+                with connection.execute_wrapper(synchronize):
+                    response = browser.post(
+                        submission_url(run.pk), score_submission(run.pk, score),
+                        content_type="application/json", secure=True, HTTP_X_CSRFTOKEN=csrf,
+                    )
+                return response
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            result = list(executor.map(submit, requests, timeout=20))
+        self.assertTrue(synchronized.is_set(), "Both transactions must reach the write barrier.")
+        self.assertFalse(
+            any(response.status_code >= 500 for response in result),
+            [(r.status_code, r.exc_info and r.exc_info[1]) for r in result],
+        )
+        return [(response.status_code, response.json()) for response in result]
+
+    def test_parallel_same_run_returns_same_committed_receipt(self):
+        run = create_run(self.credential)
+        first, second = self.parallel_submit([(run, 120), (run, 120)])
+        self.assertEqual(first, second)
+        self.assertEqual(first[0], 201)
+        run.refresh_from_db()
+        self.assertEqual(first, (run.receipt_status, run.receipt_body))
+        self.assertEqual(ScoreAttempt.objects.count(), 1)
+        self.assertEqual(Score.objects.count(), 1)
+
+    def test_parallel_expired_run_returns_same_committed_rejection(self):
+        run = create_run(self.credential, expired=True)
+        first, second = self.parallel_submit([(run, 120), (run, 120)])
+        self.assertEqual(first, second)
+        self.assertEqual((first[0], first[1]["code"]), (410, "run_expired"))
+        run.refresh_from_db()
+        self.assertEqual(first, (run.receipt_status, run.receipt_body))
+        self.assertEqual(run.status, ScoreRun.Status.REJECTED)
+        self.assertFalse(ScoreAttempt.objects.exists())
+        self.assertFalse(Score.objects.exists())
+
+    def assert_one_accepted_submission(self, expected_status):
+        run = create_run(self.credential)
+        results = self.parallel_submit([(run, 120), (run, 200)])
+        self.assertCountEqual([code for code, _ in results], [expected_status, 409])
+        self.assertIn((409, {"code": "run_already_submitted"}), results)
+        accepted = next(body for code, body in results if code == expected_status)
+        run.refresh_from_db()
+        self.assertEqual((run.receipt_status, run.receipt_body), (expected_status, accepted))
+        self.assertEqual(ScoreAttempt.objects.get().score, accepted["score"])
+        self.assertEqual(Score.objects.get().score, accepted["score"])
+
+    def test_parallel_same_run_with_different_payloads_accepts_only_one(self):
+        self.assert_one_accepted_submission(201)
+
+    def test_parallel_same_run_with_different_payloads_updates_existing_best_once(self):
+        Score.objects.create(player=self.player, nickname=self.player.display_name, score=100)
+        self.assert_one_accepted_submission(200)
+
+    def test_parallel_runs_create_one_player_best_and_keep_the_higher_score(self):
+        runs = [create_run(self.credential), create_run(self.credential)]
+        results = self.parallel_submit(
+            list(zip(runs, [120, 200])), synchronize_at='INSERT INTO "scores_score"'
+        )
+        self.assertCountEqual([code for code, _ in results], [200, 201])
+        self.assertEqual(Score.objects.get().score, 200)
+        self.assertCountEqual(ScoreAttempt.objects.values_list("score", flat=True), [120, 200])
+        self.assertEqual(ScoreRun.objects.filter(status=ScoreRun.Status.ACCEPTED).count(), 2)
+
+    def test_parallel_runs_cannot_lower_an_existing_best(self):
+        Score.objects.create(player=self.player, nickname=self.player.display_name, score=100)
+        runs = [create_run(self.credential), create_run(self.credential)]
+        results = self.parallel_submit(
+            list(zip(runs, [120, 200])), synchronize_at='UPDATE "scores_score" SET "score"'
+        )
+        self.assertEqual([code for code, _ in results], [200, 200])
+        self.assertEqual(results[1][1]["status"], "updated")
+        self.assertIn(results[0][1]["status"], {"updated", "kept"})
+        self.assertEqual(Score.objects.get().score, 200)
+        self.assertEqual(ScoreAttempt.objects.count(), 2)

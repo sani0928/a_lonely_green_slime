@@ -120,7 +120,7 @@
 
 - 식별 단위는 `Player`다. 랭킹 집계·중복 제거·최고점은 모두 `player_id`로 한다.
 - 닉네임은 표시 전용이고 유일성을 강제하지 않는다. 대신 모든 랭킹 행에 **항상** 고정 공개 태그를 붙인다(`민트슬라임 #7Q3K`). 같은 이름이 같은 페이지에 있을 때만 붙이면 다른 기간·페이지에서 구분이 사라지므로 조건부 표시는 쓰지 않는다.
-- 표시 이름 규칙(PR 2에서 구현): NFKC 정규화 → 제어 문자(Cc/Cf, 양방향 제어 문자 포함) 제거 → 연속 공백 1칸으로 축약 → 양끝 공백 제거 → 기존 길이 규칙(한글 포함 2~20, 그 외 2~32). 정규화 결과 길이로 검사한다. 시각적으로 비슷한 문자(confusables)는 정규화로 막을 수 없으므로 태그 상시 표시와 신고·관리자 조치로 대응한다. 빈 이름으로 발급하면 기본 표시 이름은 `Player`이고 화면에는 태그가 붙어 `Player #7Q3K`로 보인다(전역 번호 없음, `PlayerN` 경쟁 조건 제거).
+- 표시 이름 규칙: NFKC 정규화 → 제어 문자(Cc/Cf, 양방향 제어 문자 포함), 한글 채움 문자(U+115F·U+1160·U+3164·U+FFA0), 점자 공백(U+2800) 제거 → 연속 공백 1칸으로 축약 → 양끝 공백 제거 → 길이 검사(한글 포함 2~20, 그 외 2~32). 정규화 결과에 공백과 결합 부호를 제외한 글자·숫자·문장 부호·기호가 2자 이상 있어야 한다. 시각적으로 비슷한 문자(confusables)는 정규화로 막을 수 없으므로 태그 상시 표시와 신고·관리자 조치로 대응한다. 이름 필드를 생략하거나 빈 문자열·공백만 보내 발급하면 기본 표시 이름은 `Player`이고 화면에는 태그가 붙어 `Player #7Q3K`로 보인다.
 
 ### 2.3 데이터 모델 (제안)
 
@@ -236,7 +236,7 @@ D3의 추천은 **쿠키 + 명시적 CSRF 토큰 전달**이다.
 - 자격 증명은 **남의 Player 이름으로 기록하는 것(Player 귀속 사칭)** 을 막는다. **같은 표시 이름을 쓰는 것(표시명 위장)** 은 막지 않으며, 상시 태그·변경 이력·신고로 대응한다.
 - 다계정은 막지 못한다. IP 제한은 사람당 1개를 보장하지 못하고 공유 IP(NAT)에서 정상 사용자를 막을 수 있으므로 낮은 수준의 속도 제한만 두고, 랭킹 품질은 ban·flag 검토로 관리한다.
 - 역할별 제한(설정값 예시): Player 발급 IP당 시간당 20, run 발급 Player당 분당 6, 점수 제출 Player당 분당 6.
-- DRF 스로틀은 근사치이고 여러 gunicorn 워커가 같은 카운터를 보려면 **공유 캐시**(Redis `EVENT_REDIS_URL` 재사용)가 필요하다. Railway 프록시 뒤 실제 IP를 위해 `NUM_PROXIES`를 맞춘다.
+- DRF 스로틀은 근사치이고 여러 gunicorn 워커가 같은 카운터를 보려면 **공유 캐시**(Redis `EVENT_REDIS_URL` 재사용)가 필요하다. Railway 프록시 뒤 실제 IP를 위해 `NUM_PROXIES`를 신뢰하는 프록시 수에 맞춘다. 새 경로가 켜진 상태에서 값이 0이면 `python manage.py check`가 `players.W001` 경고를 낸다.
 - IP 카운터는 스로틀 창 길이의 캐시 TTL로만 보관하고 DB에 IP를 저장하지 않는다(D13).
 - 기본 표시 이름은 `Player`이고 화면에는 `Player #7Q3K`처럼 태그가 한 번만 붙는다.
 
@@ -281,7 +281,7 @@ D3의 추천은 **쿠키 + 명시적 CSRF 토큰 전달**이다.
 }
 ```
 
-`request_digest`는 위 본문을 키 정렬 JSON으로 정규화한 SHA-256이다.
+`request_digest`는 위 본문을 키 정렬 JSON으로 정규화한 SHA-256이다. PR 3a에서는 `run_id`(표준 UUID 문자열), `score`, `base_score`, `is_clear`, `play_seconds`(실수, 0은 0.0), `client_version`만 공백 없이 직렬화한다. `playlog`는 저장과 해시 계산에서 모두 제외한다.
 
 **상태 전이표.** 모든 경우를 하나의 `transaction.atomic()`에서 처리한다. "쓰는 행"에 없는 행은 만들거나 바꾸지 않는다.
 
@@ -293,7 +293,7 @@ D3의 추천은 **쿠키 + 명시적 CSRF 토큰 전달**이다.
 | 4 | run `issued`, 정합성 위반(클리어·시간, 3.3) | 422 `clear_mismatch` / `time_exceeds_wall_clock` | run: `rejected`, reason, evidence, digest, 영수증 |
 | 5 | run `issued`, 통과 | 201(최고점 신규) / 200 | run: `accepted`, digest, 영수증 · attempt(`accepted`) · 로그 · 최고점 |
 | 6 | run `issued`, 상한·로그 정합성 위반 | 200, `run_status=flagged` | run: `flagged`, reason, evidence, digest, 영수증 · attempt(`flagged`) · 로그(있으면) · 최고점 반영 없음 |
-| 7 | run 이미 결정됨, 같은 digest | 저장된 `receipt_status` | 없음. 저장된 `receipt_body`를 돌려주되 `run_status`만 현재 run 상태로 갱신(관리자 판정 반영) |
+| 7 | run 이미 결정됨, 같은 digest | 저장된 `receipt_status` | 없음. 저장된 `receipt_body`를 돌려주되 응답의 `run_status`만 현재 run 상태로 갱신(관리자 판정 반영). Player와 자격 증명의 사용 시각·만료를 갱신하지 않고 쿠키도 재발행하지 않음 |
 | 8 | run 이미 결정됨, 다른 digest | 409 `run_already_submitted` | 없음 |
 
 - 3·4·5·6은 **조건부 UPDATE로 run을 소비**한다: `ScoreRun.objects.filter(id=run_id, player=request.player, status="issued").update(status=..., decided_at=now, reason_code=..., evidence=..., request_digest=..., receipt_status=..., receipt_body=...)`. 판정(상태·사유·evidence)은 UPDATE 전에 계산한다(입력은 본문과 run 행뿐). 영향받은 행이 0이면 run을 다시 읽어 2·7·8로 보낸다. 1이면 같은 트랜잭션 안에서 attempt·로그·최고점을 처리한 뒤 그 결과(`created`/`updated`/`kept`, 201/200)로 영수증(`receipt_status`, `receipt_body`)을 채우고 커밋한다. 재시도 요청은 커밋된 영수증만 본다. 조건부 UPDATE는 SQLite에서도 원자적이며, `select_for_update()`(SQLite에서 무효)에 의존하지 않는다.
@@ -301,7 +301,8 @@ D3의 추천은 **쿠키 + 명시적 CSRF 토큰 전달**이다.
 - 5·6에서 attempt·로그·최고점 쓰기 중 예외가 나면 트랜잭션 전체가 롤백되어 run은 `issued`로 남고, 클라이언트는 같은 본문으로 재시도할 수 있다.
 - 최고점(5만): `Score.objects.get_or_create(player=p, defaults={"score": new, "nickname": p.display_name})`. Django 내장 `get_or_create`는 경쟁 삽입의 `IntegrityError`를 자체 savepoint로 잡고 다시 읽는다(부분 유니크 제약이 근거). 새로 만들었으면 `created`. 아니면 `Score.objects.filter(player=p, score__lt=new).update(score=new, last_played_at=now)`의 영향 행 수로 `updated`/`kept`를 정하고, `kept`면 `filter(player=p).update(last_played_at=now)`로 활동 시각만 갱신한다(`update()`는 `auto_now`를 적용하지 않으므로 명시). `last_played_at`의 의미는 지금과 같이 "마지막으로 accepted 판을 제출한 시각"이다.
 - 응답(영수증 본문): `{player_id, public_tag, display_name, nickname(=display_name), score, status: created|updated|kept|null, run_status: accepted|flagged|rejected, code?}`. flagged·rejected는 `status=null`.
-- 동시성 테스트는 PostgreSQL에서만 의미가 있으므로 PR 3a에서 CI Django 잡에 PostgreSQL 서비스를 추가한다(동일 run 병렬 제출, 같은 Player 다른 run 병렬 제출과 최초 최고점 경쟁, 저장 중 예외 후 재시도, 만료·거부 후 재시도, 정상 저장 후 응답 유실 재시도, 관리자 판정 후 재시도).
+- SQLite에서 두 트랜잭션이 먼저 읽고 동시에 쓰기 잠금으로 전환하면 한쪽이 실패할 수 있다. PR 3a는 run을 소비하는 조건부 UPDATE를 트랜잭션의 첫 쿼리로 실행한다. 만료 여부는 UPDATE의 `CASE`에서 같은 기준 시각으로 계산한다. 그 뒤 run을 읽어 소비 결과에 따라 영수증을 저장하거나 기존 판정을 반환한다.
+- CI는 파일 기반 SQLite(`SQLITE_TEST_NAME`에 임시 테스트 DB 경로 지정)와 PostgreSQL 양쪽에서 별도 연결로 동일 run과 같은 Player의 다른 run을 병렬 제출한다. SQLite는 run 소비 직전, PostgreSQL은 run 소비 또는 최고점 생성·갱신 직전에 두 요청을 동기화한다. 저장 중 예외, 만료·거부, 정상 저장 후 응답 유실, 관리자 판정 후 재시도도 검증한다.
 
 ### 3.3 입력·시간·점수 검사
 
@@ -310,7 +311,7 @@ D3의 추천은 **쿠키 + 명시적 CSRF 토큰 전달**이다.
 - `score`, `base_score`: JSON 정수(소수부 없음), 0 이상, 2^31-1 이하. 문자열·bool·NaN·Infinity 거부. 지금처럼 0으로 바꿔 저장하지 않는다.
 - `play_seconds`: 유한 실수, 0 이상, 초 단위.
 - `is_clear`: JSON bool.
-- `client_version`: 최소 버전 이상(미달은 400 `client_outdated`).
+- `client_version`: 점으로 구분한 세 정수(최대 32자)를 순서대로 비교한다. `SCORES_MIN_CLIENT_VERSION`(기본 `0.0.0`) 미만인 신규 제출은 400 `client_outdated`로 거부한다. 이미 결정된 run의 재시도는 기존 영수증 규칙을 따른다.
 - 본문 전체 64KB 이하.
 
 정합성 규칙(상수는 설정값):
@@ -414,7 +415,7 @@ PR 6 통합 테스트(하나의 시나리오): 같은 닉네임 `Score` 중복 2
 |---|---|---|
 | `SCORES_LEGACY_WRITES` | on (PR 8에서 off) | off면 레거시 `POST /api/scores/`와 구 `POST /api/playlogs/`가 410 `legacy_closed` |
 | `SCORES_NEW_PATH_ENABLED` | off | on일 때만 `POST /api/players/`, `POST /api/scores/runs/`, `.../submit/`가 열림. 판정 규칙(PR 3b)과 로그 결합(PR 4)이 배포된 뒤 PR 5와 함께 켠다. 그래서 PR 3a 단독으로는 검사 없는 새 쓰기가 생기지 않는다 |
-| `SCORES_WRITES_PAUSED` | off | on이면 위 모든 쓰기(레거시·새 경로·플레이어 발급·이름 변경)가 503 `writes_paused`. 읽기는 유지 |
+| `SCORES_WRITES_PAUSED` | off | on이면 모든 쓰기(레거시·새 경로·플레이어 발급·이름 변경·자격 증명 폐기)가 503 `writes_paused`. 읽기는 유지하되 자격 증명 만료는 연장하지 않음 |
 | `SCORES_LEADERBOARD_BY_PLAYER` | off (PR 8에서 on) | Player 모드 랭킹 |
 
 **모드별 롤백 하한.**

@@ -1,20 +1,26 @@
 from datetime import timedelta
 import re
 
+from django.conf import settings
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.decorators import api_view
+from rest_framework.decorators import api_view, authentication_classes
 from rest_framework.response import Response
 
-from .models import Score, ScoreAttempt
+from players.throttles import RankingThrottle
+from players.views import PlayerAPIView
+
+from .models import Score, ScoreAttempt, ScoreRun
+from .services import MAX_SUBMISSION_BYTES, InvalidSubmission, parse_submission, submit_score_run
 
 
 PERIOD_DAYS = {"7d": 7, "30d": 30, "1y": 365}
+RUN_LIFETIME = timedelta(hours=6)
 
 
 def _generate_auto_player_nickname():
     """Generate the next PlayerN nickname for anonymous submissions."""
-    qs = Score.objects.filter(nickname__startswith="Player").only("nickname")
+    qs = Score.objects.filter(player__isnull=True, nickname__startswith="Player").only("nickname")
     max_n = 0
     pattern = re.compile(r"^Player(\d+)$")
     for obj in qs:
@@ -59,9 +65,9 @@ def _validate_nickname(nickname: str):
 
 def _get_period_leaderboard(since, limit):
     attempts = (
-        ScoreAttempt.objects.filter(played_at__gte=since)
+        ScoreAttempt.objects.public().filter(played_at__gte=since)
         .only("nickname", "score", "play_seconds")
-        .order_by("-score", "-played_at")
+        .order_by("-score", "-played_at", "-id")
     )
     seen = set()
     data = []
@@ -82,8 +88,13 @@ def _get_period_leaderboard(since, limit):
 
 
 @api_view(["GET", "POST"])
+@authentication_classes([])
 def score_list(request):
     if request.method == "POST":
+        if settings.SCORES_WRITES_PAUSED:
+            return Response({"code": "writes_paused"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        if not settings.SCORES_LEGACY_WRITES:
+            return Response({"code": "legacy_closed"}, status=status.HTTP_410_GONE)
         raw_nickname = (request.data.get("nickname") or "").strip()
         try:
             score_val = max(0, int(request.data.get("score", 0)))
@@ -107,10 +118,11 @@ def score_list(request):
             nickname=nickname,
             score=score_val,
             play_seconds=play_seconds,
+            status=ScoreAttempt.Status.ACCEPTED,
         )
 
         # Keep one all-time best score per nickname, but refresh activity on every run.
-        existing = Score.objects.filter(nickname=nickname).first()
+        existing = Score.objects.filter(player__isnull=True, nickname=nickname).first()
         if existing is None:
             obj = Score.objects.create(nickname=nickname, score=score_val)
             return Response(
@@ -141,3 +153,52 @@ def score_list(request):
 
     since = timezone.now() - timedelta(days=days)
     return Response(_get_period_leaderboard(since, limit))
+
+
+class ScoreRunIssueThrottle(RankingThrottle):
+    scope = "score_run_issue"
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {"scope": self.scope, "ident": request.user.pk}
+
+
+class ScoreRunSubmitThrottle(ScoreRunIssueThrottle):
+    scope = "score_run_submit"
+
+
+class ScoreRunAPIView(PlayerAPIView):
+    paused_methods = ("POST",)
+    requires_new_path = True
+
+
+class ScoreRunIssueView(ScoreRunAPIView):
+    throttle_classes = (ScoreRunIssueThrottle,)
+
+    def post(self, request):
+        issued_at = timezone.now()
+        run = ScoreRun.objects.create(
+            player=request.user,
+            credential=request.auth,
+            issued_at=issued_at,
+            expires_at=issued_at + RUN_LIFETIME,
+        )
+        return Response(
+            {"run_id": str(run.pk), "expires_at": run.expires_at},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class ScoreRunSubmitView(ScoreRunAPIView):
+    throttle_classes = (ScoreRunSubmitThrottle,)
+
+    def post(self, request, run_id):
+        try:
+            if request.content_type.split(";", 1)[0].strip().lower() != "application/json":
+                raise InvalidSubmission()
+            submission = parse_submission(request.read(MAX_SUBMISSION_BYTES + 1), run_id)
+        except InvalidSubmission:
+            return Response({"code": "invalid_body"}, status=status.HTTP_400_BAD_REQUEST)
+
+        result = submit_score_run(run_id, request.user, submission)
+        self.refresh_credential_on_success = not result.replayed
+        return Response(result.body, status=result.status)

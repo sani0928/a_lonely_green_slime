@@ -1,8 +1,10 @@
 from datetime import datetime
 
+from django.conf import settings
+from django.db import IntegrityError
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.decorators import api_view
+from rest_framework.decorators import api_view, authentication_classes
 from rest_framework.response import Response
 
 from .models import PlayLog
@@ -74,7 +76,13 @@ def _sanitize_snapshots(value):
 
 
 @api_view(["POST"])
+@authentication_classes([])
 def playlog_create(request):
+    if settings.SCORES_WRITES_PAUSED:
+        return Response({"code": "writes_paused"}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+    if not settings.SCORES_LEGACY_WRITES:
+        return Response({"code": "legacy_closed"}, status=status.HTTP_410_GONE)
+
     anonymous_id = (request.data.get("anonymous_id") or "").strip()
     run_id = (request.data.get("run_id") or "").strip()
 
@@ -88,6 +96,8 @@ def playlog_create(request):
             {"detail": "run_id is required."},
             status=status.HTTP_400_BAD_REQUEST,
         )
+    if anonymous_id.startswith(("player:", "srun:")) or run_id.startswith(("player:", "srun:")):
+        return Response({"code": "reserved_playlog_id"}, status=status.HTTP_400_BAD_REQUEST)
 
     data = {
         "started_at": _parse_dt(request.data.get("started_at")),
@@ -107,11 +117,18 @@ def playlog_create(request):
         "snapshots": _sanitize_snapshots(request.data.get("snapshots")),
     }
 
-    obj, created = PlayLog.objects.update_or_create(
-        anonymous_id=anonymous_id,
-        run_id=run_id,
-        defaults=data,
-    )
+    try:
+        obj, created = PlayLog.objects.filter(score_run__isnull=True).update_or_create(
+            anonymous_id=anonymous_id,
+            run_id=run_id,
+            defaults=data,
+        )
+    except IntegrityError:
+        if PlayLog.objects.filter(
+            anonymous_id=anonymous_id, run_id=run_id, score_run__isnull=False
+        ).exists():
+            return Response({"code": "playlog_conflict"}, status=status.HTTP_409_CONFLICT)
+        raise
 
     return Response(
         {

@@ -16,6 +16,8 @@ class PlayLog(models.Model):
     is_clear = models.BooleanField(default=False)
     snapshots = models.JSONField(default=list, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+    player = models.ForeignKey("players.Player", on_delete=models.PROTECT, null=True, blank=True)
+    score_run = models.OneToOneField("scores.ScoreRun", on_delete=models.PROTECT, null=True, blank=True)
 
     class Meta:
         ordering = ["-created_at"]
