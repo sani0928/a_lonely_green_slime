@@ -2,6 +2,8 @@ import GameScene from "./GameScene.js";
 import { resumeEventRun, storeEventRun } from "../api/eventApi.js";
 import * as HudSystem from "../systems/hudSystem.js";
 import { cellPosition } from "../core/cellRules.js";
+import { USE_PIXEL_SPRITES } from "../config/constants.js";
+import { createPixelCoin } from "../render/coinSprite.js";
 import {
   getDirIndexFromVector,
   getEntityMappingForEnemyType,
@@ -151,8 +153,12 @@ export default class EventGameScene extends GameScene {
     }
     this.syncEnemies(state.enemies || []);
     this.syncProjectiles(state.enemyProjectiles || []);
-    this.syncRewards(this.coins, this.serverCoinSprites, state.coins || [], "coin");
-    this.syncRewards(this.items, this.serverItemSprites, state.items || [], "fragments");
+    this.syncRewards(this.serverCoinSprites, state.coins || [], ({ x, y, value }) =>
+      USE_PIXEL_SPRITES ? createPixelCoin(this, x, y, value) : this.coins.create(x, y, "coin")
+    );
+    this.syncRewards(this.serverItemSprites, state.items || [], ({ x, y }) =>
+      this.items.create(x, y, "fragments", 0).setScale(0.55)
+    );
     this.serverCellProjectiles = state.cellProjectiles || [];
     HudSystem.updateDashboard(this);
   }
@@ -199,14 +205,13 @@ export default class EventGameScene extends GameScene {
     }
   }
 
-  syncRewards(group, sprites, rewards, texture) {
+  syncRewards(sprites, rewards, createSprite) {
     const activeIds = new Set();
     for (const reward of rewards) {
       activeIds.add(reward.id);
       let sprite = sprites.get(reward.id);
       if (!sprite) {
-        sprite = group.create(reward.x, reward.y, texture, texture === "fragments" ? 0 : undefined);
-        if (texture === "fragments") sprite.setScale(0.55);
+        sprite = createSprite(reward);
         sprites.set(reward.id, sprite);
       }
       sprite.setPosition(reward.x, reward.y);
