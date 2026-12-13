@@ -1,0 +1,46 @@
+{
+  "record": {
+    "format": 1,
+    "mode": "event",
+    "seed": "s1-checkpoint-roundtrip",
+    "engineVersion": 1,
+    "balanceHash": "legacy-v1",
+    "start": {
+      "kind": "fresh"
+    },
+    "inputs": [
+      [
+        1,
+        8
+      ],
+      [
+        91,
+        2
+      ],
+      [
+        190,
+        4
+      ],
+      [
+        270,
+        1
+      ],
+      [
+        368,
+        8
+      ],
+      [
+        465,
+        0
+      ]
+    ],
+    "commands": []
+  },
+  "stopAt": 600,
+  "checkpointAt": 225,
+  "expect": {
+    "survived": true,
+    "commands": []
+  },
+  "hash": "7bf0676c43735fcb7819dd81eece7b84c986c9de421d9730b0dbf7f940cfd714"
+}

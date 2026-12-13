@@ -1,0 +1,102 @@
+{
+  "record": {
+    "format": 1,
+    "mode": "event",
+    "seed": "s1-choice",
+    "engineVersion": 1,
+    "balanceHash": "legacy-v1",
+    "start": {
+      "kind": "checkpoint",
+      "checkpoint": {
+        "version": 1,
+        "elapsed": 0,
+        "score": 0,
+        "kills": 0,
+        "player": {
+          "x": 1600,
+          "y": 1600,
+          "hp": 5,
+          "maxHp": 10,
+          "attack": 12,
+          "speed": 240,
+          "invincibleUntil": 0
+        },
+        "cells": {
+          "activeCount": 3,
+          "radius": 60,
+          "rotationSpeed": 1,
+          "angle": 0
+        },
+        "input": {
+          "up": false,
+          "down": false,
+          "left": false,
+          "right": false
+        },
+        "enemies": [],
+        "enemyProjectiles": [],
+        "cellProjectiles": [],
+        "coins": [],
+        "items": [
+          {
+            "id": 1,
+            "kind": "fragment",
+            "x": 1720,
+            "y": 1600
+          }
+        ],
+        "nextEnemyId": 1,
+        "nextEntityId": 2,
+        "nextItemKillThreshold": 20,
+        "spawnAccumulator": 0,
+        "finished": false,
+        "pendingChoice": null,
+        "attackUpgradeCount": 0,
+        "randomState": 2024313831
+      }
+    },
+    "inputs": [
+      [
+        1,
+        8
+      ],
+      [
+        8,
+        0
+      ]
+    ],
+    "commands": [
+      [
+        7,
+        1,
+        {
+          "type": "choose",
+          "choiceId": 1,
+          "choice": "attack"
+        }
+      ]
+    ]
+  },
+  "stopAt": 60,
+  "expect": {
+    "survived": true,
+    "commands": [
+      {
+        "atStep": 7,
+        "seq": 1,
+        "accepted": true,
+        "pendingChoiceBefore": [
+          "cell_count",
+          "attack",
+          "hp"
+        ],
+        "pendingChoice": null,
+        "attack": 17,
+        "attackUpgradeCount": 1,
+        "hp": 5,
+        "activeCellCount": 3
+      }
+    ]
+  },
+  "hash": "81d9bc0836e7e8b1a00c9778e161505f72d8c0466cda439e67dab47caeb1c7a9"
+}
