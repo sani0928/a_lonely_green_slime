@@ -9,6 +9,7 @@ from rest_framework import status
 from rest_framework.decorators import api_view, authentication_classes
 from rest_framework.response import Response
 
+from players.models import Player
 from players.throttles import RankingThrottle
 from players.views import PlayerAPIView
 
@@ -22,13 +23,18 @@ PERIOD_DAYS = {"7d": 7, "30d": 30, "1y": 365}
 
 def _generate_auto_player_nickname():
     """Generate the next PlayerN nickname for anonymous submissions."""
-    qs = Score.objects.filter(
+    names = Score.objects.filter(
         Q(player__isnull=True) | Q(player__is_legacy=True), nickname__startswith="Player"
-    ).only("nickname")
+    ).order_by().values_list("nickname", flat=True)
+    # A historical attempt can have a legacy owner without a surviving best.
+    # Reserve the original grouping key, independent of the current display name.
+    reserved = Player.objects.filter(
+        is_legacy=True, legacy_nickname__startswith="Player"
+    ).values_list("legacy_nickname", flat=True)
     max_n = 0
     pattern = re.compile(r"^Player(\d+)$")
-    for obj in qs:
-        m = pattern.match(obj.nickname or "")
+    for name in names.union(reserved, all=True).iterator():
+        m = pattern.match(name)
         if not m:
             continue
         try:

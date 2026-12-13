@@ -305,6 +305,45 @@ class LegacyBackfillTests(TransactionTestCase):
         self.assertEqual(response.json()["nickname"], "Player11")
         self.assertTrue(Score.objects.filter(player=None, nickname="Player11").exists())
 
+    @override_settings(SCORES_NEW_PATH_ENABLED=False, SCORES_LEGACY_WRITES=True, SCORES_WRITES_PAUSED=False)
+    def test_mode_a_reserves_auto_names_after_backfill_but_keeps_explicit_names(self):
+        def submit(name, score, expected):
+            response = self.client.post(
+                SCORES_URL, {"nickname": name, "score": score}, content_type="application/json"
+            )
+            self.assertEqual(response.status_code, 201)
+            self.assertEqual(response.json()["nickname"], expected)
+
+        submit("", 10, "Player1")
+        self.command()
+        first = Player.objects.get(legacy_nickname="Player1")
+        submit("Player", 80, "Player2")
+        submit("", 30, "Player3")
+        self.command()
+        self.assertEqual(Score.objects.get(player=first).score, 10)
+        self.assertEqual(ScoreAttempt.objects.get(player=first).score, 10)
+        for name, score in (("Player2", 80), ("Player3", 30)):
+            owner = Player.objects.get(legacy_nickname=name)
+            self.assertEqual(Score.objects.get(player=owner).score, score)
+            self.assertEqual(ScoreAttempt.objects.get(player=owner).score, score)
+
+        submit("Player1", 50, "Player1")
+        self.assertEqual(Score.objects.get(player=first).score, 10)
+        self.command()
+        self.assertEqual(Player.objects.count(), 3)
+        self.assertEqual(Score.objects.get(player=first).score, 50)
+        self.assertCountEqual(ScoreAttempt.objects.filter(player=first).values_list("score", flat=True), [10, 50])
+        self.assertEqual(self.command(), self.unchanged)
+
+    def test_auto_name_reserves_backfilled_attempt_even_without_best(self):
+        ScoreAttempt.objects.create(nickname="Player1", score=10)
+        self.command()
+        response = self.client.post(SCORES_URL, {"score": 80}, content_type="application/json")
+        self.assertEqual(response.json()["nickname"], "Player2")
+        self.command()
+        self.assertEqual(ScoreAttempt.objects.get(player__legacy_nickname="Player1").score, 10)
+        self.assertEqual(ScoreAttempt.objects.get(player__legacy_nickname="Player2").score, 80)
+
     def test_deferred_work_retries_collisions_and_commits_only_completed_batches(self):
         Player.objects.create(public_tag="TAG001")
         for name in ("First", "Next"):
@@ -707,6 +746,27 @@ class ScoreRunApiMixin:
 
 @override_settings(**RUN_API_SETTINGS)
 class ScoreRunApiTests(ScoreRunApiMixin, TestCase):
+    def test_recovery_advertises_the_actual_path_and_respects_pause_after_backfill(self):
+        Score.objects.create(nickname="Player1", score=10)
+        backfill.backfill(apps, connection.alias)
+        for enabled in (False, True):
+            with self.settings(SCORES_NEW_PATH_ENABLED=enabled, SCORES_LEGACY_WRITES=False):
+                for paused in (False, True):
+                    with self.settings(SCORES_WRITES_PAUSED=paused):
+                        csrf = self.browser.get("/api/players/csrf/", secure=True)
+                        self.assertIs(csrf.json()["scores_new_path_enabled"], enabled)
+                        self.assertIn("no-store", csrf["Cache-Control"])
+                        run = self.post(RUNS_URL, {}, HTTP_X_CSRFTOKEN=csrf.json()["csrf_token"])
+                        self.assertEqual(run.status_code, 503 if paused else (201 if enabled else 404))
+                        for path in (SCORES_URL, PLAYLOGS_URL):
+                            response = self.post(path, {})
+                            expected = (503, "writes_paused") if paused else (410, "legacy_closed")
+                            self.assertEqual((response.status_code, response.json()["code"]), expected)
+        self.assertEqual(ScoreRun.objects.count(), 1)
+        self.assertEqual(Score.objects.get().score, 10)
+        self.assertFalse(ScoreAttempt.objects.exists())
+        self.assertFalse(PlayLog.objects.exists())
+
     def test_run_issuance_stores_owning_device_and_six_hour_expiry(self):
         before = django_timezone.now()
         response = self.post(RUNS_URL, {}, HTTP_X_CSRFTOKEN=self.csrf)
