@@ -6,6 +6,33 @@
 - **root**: JS기반 웹게임 (`index.html`, `package.json`, `src/`, `assets/`, `docs/`)
 - **root/backend**: Django기반 백엔드 (`scores`·`feedback`·`playlogs` API, 앱)
 
+### 로컬 개발
+
+Node.js 24와 npm을 설치하고 원하는 최신 `develop` 코드를 로컬에 준비합니다. Windows PowerShell에서 저장소 루트로 이동해 실행합니다. 공백이나 한글이 있는 경로는 `Set-Location -LiteralPath '경로'`로 열 수 있습니다.
+
+```powershell
+npm run dev
+```
+
+- 터미널에 표시되는 `http://127.0.0.1:5173/`을 엽니다. 포트가 사용 중이면 표시된 새 포트를 사용합니다. `/ko/`는 한국어이며 `/`는 저장된 설정과 브라우저 언어를 따릅니다. 영어는 설정에서 선택할 수 있습니다.
+- 현재 폴더의 파일을 그대로 실행합니다. Git 브랜치나 작업 파일을 자동으로 변경하지 않습니다. CSS는 저장 즉시 갱신되며 JS 변경은 페이지를 다시 불러올 수 있습니다. 종료는 Ctrl+C입니다.
+- 루트에 `node_modules`가 없으면 처음 한 번만 잠금 파일로 설치합니다. 기존 설치는 지우지 않습니다. 설치가 중단됐거나 Vite가 빠졌다면 `npm install --include=dev`로 복구합니다.
+
+**실제 Railway develop 공유 데이터에 반영됩니다.** 점수, 플레이 로그, 피드백 등에는 테스트 데이터만 사용하세요. 로컬 DB, Redis, Python, Railway CLI 또는 별도 환경 변수는 필요 없습니다. 연결 문자열과 비밀키를 로컬에 복사하지 마세요.
+
+| 로컬 경로 | 연결 대상 |
+| --- | --- |
+| `/api/`, `/auth/` | [개발 프런트](https://frontend-develop-9127566e.up.railway.app)의 통합 프록시를 거쳐 develop Django와 PostgreSQL 사용 |
+| `/__event` | 로컬 WebSocket을 `wss://nodejs-develop-231c841b.up.railway.app/`으로 전달합니다. 이벤트 서버가 develop Redis를 사용합니다. |
+
+이 명령은 루프백에서만 수신합니다. 빌드용 `VITE_GAME_API_BASE_URL`과 `.env`를 읽지 않으며 개발 서버 장애 시 운영으로 전환하지 않습니다. 브라우저가 보낸 출처를 확인한 뒤 개발 프런트의 출처로 전달합니다. 쿠키는 로컬 전용 이름을 쓰며 Secure, HttpOnly, SameSite 속성과 Django의 CSRF 검사를 유지합니다. 최신 Chrome에서 출력된 주소를 그대로 사용하세요.
+
+**Google 로그인은 개발 사이트에서 완료됩니다.** 로그인 시작 시 개발 프런트로 이동합니다. 등록된 콜백은 `https://frontend-develop-9127566e.up.railway.app/auth/google/callback/`이며 세션은 해당 호스트에만 남습니다. 로컬 화면에 로그인 상태가 이어지지 않습니다. 인증이 필요한 이벤트는 개발 사이트에서 서버 입장이 활성화됐을 때 확인하세요.
+
+로컬 Django와 이벤트 서버까지 실행하려면 [전체 스택 준비 절차](docs/railway_staging.md#로컬-앱에서-staging-db-사용)를 거친 뒤 `npm run dev:stack`을 사용합니다. 기존 `npm run dev:web`은 별도 개발 프록시 없이 Vite만 실행합니다.
+
+### 검증 및 배포
+
 `npm run test:assets`로 Vite 빌드 후 `/`와 `/ko/`에서 사용하는 게임 리소스의 경로를 확인할 수 있습니다.
 
 Railway의 개발 환경과 운영 전환은 [프런트 배포 및 롤백 절차](docs/railway_frontend.md)를 따릅니다.

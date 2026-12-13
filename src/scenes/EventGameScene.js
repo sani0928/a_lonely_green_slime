@@ -56,7 +56,8 @@ export default class EventGameScene extends GameScene {
 
   connect(entry) {
     if (!entry?.ws_url) return this.returnToMenu(t("event.webSocketNotConfigured"));
-    const socket = new WebSocket(entry.ws_url);
+    // The local develop server pins both first connections and retries to its proxy.
+    const socket = new WebSocket(import.meta.env?.DEV_EVENT_WS_URL || entry.ws_url);
     this.socket = socket;
     const remaining = this.reconnectDeadline ? this.reconnectDeadline - performance.now() : connectAttemptMs;
     const timer = setTimeout(() => socket.close(), Math.min(connectAttemptMs, Math.max(0, remaining)));
