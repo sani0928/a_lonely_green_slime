@@ -5,7 +5,7 @@ from secrets import choice
 from unicodedata import normalize
 
 from django.db import IntegrityError, connections, transaction
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import Exists, OuterRef, Q, Value
 
 
 BATCH_SIZE = 100
@@ -76,13 +76,20 @@ def backfill(apps, alias, *, automatic=False, batch_size=BATCH_SIZE):
     players = apps.get_model("players", "Player").objects.using(alias)
     attempts = apps.get_model("scores", "ScoreAttempt").objects.using(alias)
     scores = apps.get_model("scores", "Score").objects.using(alias)
-    pending = attempts.filter(run_id=None, player_id=None).order_by()
-    unlinked = scores.filter(player_id=None).order_by()
     counts = {"players_created": 0, "attempts_linked": 0, "bests_changed": 0}
     with _exclusive(alias):
-        # Bound pre-deploy work even for a single nickname with many attempts.
-        if automatic and sum(q.order_by()[:AUTO_ROW_LIMIT + 1].count() for q in (attempts, scores)) > AUTO_ROW_LIMIT:
-            return {"deferred": True}
+        if automatic:
+            # A single statement defines both the limit and membership. Later
+            # inserts (even for these same names) belong to the catch-up command.
+            attempt_keys = attempts.order_by().annotate(is_attempt=Value(True)).values_list("pk", "is_attempt")
+            score_keys = scores.order_by().annotate(is_attempt=Value(False)).values_list("pk", "is_attempt")
+            keys = list(attempt_keys.union(score_keys, all=True)[:AUTO_ROW_LIMIT + 1])
+            if len(keys) > AUTO_ROW_LIMIT:
+                return {"deferred": True}
+            attempts = attempts.filter(pk__in=[pk for pk, is_attempt in keys if is_attempt])
+            scores = scores.filter(pk__in=[pk for pk, is_attempt in keys if not is_attempt])
+        pending = attempts.filter(run_id=None, player_id=None).order_by()
+        unlinked = scores.filter(player_id=None).order_by()
         # Non-winning Score rows stay unlinked forever. Advance by nickname,
         # not OFFSET or repeated LIMIT on a changing set of unlinked rows.
         last = None

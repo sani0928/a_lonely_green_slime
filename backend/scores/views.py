@@ -2,6 +2,7 @@ from datetime import timedelta
 import re
 
 from django.conf import settings
+from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 from rest_framework import status
@@ -90,6 +91,33 @@ def _get_period_leaderboard(since, limit):
     return data
 
 
+def _record_legacy(nickname, score, play_seconds):
+    candidates = Score.objects.filter(player__isnull=True, nickname=nickname)
+    while True:
+        # Read outside the transaction so SQLite's first statement is a write.
+        # The backfill may move this row or another POST may improve its score.
+        existing = candidates.first()
+        with transaction.atomic():
+            if existing is None:
+                Score.objects.create(nickname=nickname, score=score)
+                best, outcome = score, "created"
+            else:
+                best = max(score, existing.score)
+                changed = candidates.filter(pk=existing.pk, score=existing.score).update(
+                    score=best, last_played_at=timezone.now()
+                )
+                if not changed:
+                    continue
+                outcome = "updated" if score > existing.score else "kept"
+            ScoreAttempt.objects.create(
+                nickname=nickname, score=score, play_seconds=play_seconds, status=ScoreAttempt.Status.ACCEPTED,
+            )
+            return Response(
+                {"nickname": nickname, "score": best, "status": outcome},
+                status=status.HTTP_201_CREATED if outcome == "created" else status.HTTP_200_OK,
+            )
+
+
 @api_view(["GET", "POST"])
 @authentication_classes([])
 def score_list(request):
@@ -117,35 +145,7 @@ def score_list(request):
                 return Response({"detail": error}, status=status.HTTP_400_BAD_REQUEST)
             nickname = raw_nickname
 
-        ScoreAttempt.objects.create(
-            nickname=nickname,
-            score=score_val,
-            play_seconds=play_seconds,
-            status=ScoreAttempt.Status.ACCEPTED,
-        )
-
-        # Keep one all-time best score per nickname, but refresh activity on every run.
-        existing = Score.objects.filter(player__isnull=True, nickname=nickname).first()
-        if existing is None:
-            obj = Score.objects.create(nickname=nickname, score=score_val)
-            return Response(
-                {"nickname": obj.nickname, "score": obj.score, "status": "created"},
-                status=status.HTTP_201_CREATED,
-            )
-
-        if score_val > existing.score:
-            existing.score = score_val
-            existing.save(update_fields=["score", "last_played_at"])
-            return Response(
-                {"nickname": existing.nickname, "score": existing.score, "status": "updated"},
-                status=status.HTTP_200_OK,
-            )
-
-        existing.save(update_fields=["last_played_at"])
-        return Response(
-            {"nickname": existing.nickname, "score": existing.score, "status": "kept"},
-            status=status.HTTP_200_OK,
-        )
+        return _record_legacy(nickname, score_val, play_seconds)
 
     period = (request.GET.get("period") or "30d").lower()
     days = PERIOD_DAYS.get(period, 30)

@@ -39,11 +39,142 @@ class LegacyBackfillTests(TransactionTestCase):
     target = ("scores", "0006_backfill_legacy_players")
     unchanged = "players_created=0 attempts_linked=0 bests_changed=0"
 
+    @override_settings(SCORES_WRITES_PAUSED=True)
     def migrate(self, target):
         MigrationExecutor(connection).migrate([target])
 
     def command(self, size=1):
         return call_command("backfill_legacy_players", batch_size=size, stdout=StringIO())
+
+    def race_before(self, matches, operation, competing_write):
+        """Commit on a second connection at the exact read/write boundary."""
+        reached, resume = Event(), Event()
+
+        def pause(execute, sql, params, many, context):
+            if not reached.is_set() and matches(sql):
+                reached.set()
+                if not resume.wait(15):
+                    raise TimeoutError("Waiting for competing write")
+            return execute(sql, params, many, context)
+
+        def run():
+            try:
+                with connection.execute_wrapper(pause):
+                    return operation()
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(run)
+            try:
+                self.assertTrue(reached.wait(10), "Expected SQL boundary not reached")
+                competing_write()
+            finally:
+                resume.set()
+            return future.result(timeout=15)
+
+    def test_automatic_backfill_defers_all_if_snapshot_exceeds_limit(self):
+        Score.objects.create(nickname="Mint", score=10)
+        ScoreAttempt.objects.bulk_create([ScoreAttempt(nickname="Mint", score=10) for _ in range(498)])
+        counts = self.race_before(
+            lambda sql: " UNION " in sql,
+            lambda: backfill.backfill(apps, connection.alias, automatic=True),
+            lambda: ScoreAttempt.objects.bulk_create(
+                [ScoreAttempt(nickname="Mint", score=80) for _ in range(502)]
+            ),
+        )
+        self.assertEqual(counts, {"deferred": True})
+        self.assertFalse(Player.objects.exists())
+        self.assertEqual(ScoreAttempt.objects.filter(player=None).count(), 1000)
+        self.assertEqual(Score.objects.filter(player=None).count(), 1)
+        self.assertEqual(self.command(), "players_created=1 attempts_linked=1000 bests_changed=1")
+        self.assertEqual(self.command(), self.unchanged)
+
+    def test_automatic_backfill_does_not_expand_snapshot_for_new_rows(self):
+        first = Score.objects.create(nickname="Mint", score=10)
+        ScoreAttempt.objects.bulk_create([ScoreAttempt(nickname="Mint", score=10) for _ in range(499)])
+
+        def insert():
+            for name in ("Mint", "Other"):
+                ScoreAttempt.objects.create(nickname=name, score=80)
+                Score.objects.create(nickname=name, score=80)
+
+        counts = self.race_before(
+            lambda sql: " UNION " in sql and "nickname" in sql,
+            lambda: backfill.backfill(apps, connection.alias, automatic=True),
+            insert,
+        )
+        self.assertEqual(counts, {"players_created": 1, "attempts_linked": 499, "bests_changed": 1})
+        self.assertEqual(Score.objects.get(player__isnull=False).pk, first.pk)
+        self.assertEqual(ScoreAttempt.objects.filter(player=None).count(), 2)
+        self.assertEqual(self.command(), "players_created=1 attempts_linked=2 bests_changed=2")
+        self.assertEqual(self.command(), self.unchanged)
+
+    def test_automatic_limit_counts_rows_even_if_one_table_is_empty(self):
+        with patch.object(backfill, "AUTO_ROW_LIMIT", 2):
+            for model in (Score, ScoreAttempt):
+                for score in range(3):
+                    model.objects.create(nickname="Mint", score=score)
+                self.assertEqual(backfill.backfill(apps, connection.alias, automatic=True), {"deferred": True})
+                self.assertFalse(Player.objects.exists())
+                model.objects.filter(score=0).delete()
+                counts = backfill.backfill(apps, connection.alias, automatic=True)
+                self.assertEqual(counts["players_created"], 1)
+                self.assertEqual(counts["attempts_linked"], 2 if model is ScoreAttempt else 0)
+                self.assertEqual(counts["bests_changed"], 1 if model is Score else 0)
+                backfill.reverse_backfill(apps, connection.alias)
+                model.objects.all().delete()
+
+    def test_legacy_post_reselects_after_backfill_moves_the_candidate(self):
+        for incoming in (80, 5):
+            name = f"Mint{incoming}"
+            original = Score.objects.create(nickname=name, score=10)
+            response = self.race_before(
+                lambda sql: sql.startswith('UPDATE "scores_score" SET'),
+                lambda: Client().post(SCORES_URL, {"nickname": name, "score": incoming},
+                                      content_type="application/json"),
+                self.command,
+            )
+            moved = Score.objects.get(pk=original.pk)
+            self.assertIsNotNone(moved.player_id)
+            self.assertEqual((moved.score, moved.last_played_at), (10, original.last_played_at))
+            self.assertEqual(response.status_code, 201)
+            self.assertEqual(response.json(), {"nickname": name, "score": incoming, "status": "created"})
+            self.assertEqual(Score.objects.get(nickname=name, player=None).score, incoming)
+            self.assertEqual(ScoreAttempt.objects.get(nickname=name).score, incoming)
+            self.command()
+            self.assertEqual(Score.objects.get(player_id=moved.player_id).score, max(incoming, 10))
+            self.assertEqual(self.command(), self.unchanged)
+
+    @override_settings(SCORES_LEGACY_WRITES=True, SCORES_WRITES_PAUSED=False)
+    def test_live_predeploy_defers_small_dataset_until_old_writers_drain(self):
+        self.migrate(self.previous)
+        self.addCleanup(self.migrate, self.target)
+        score = Score.objects.create(nickname="Mint", score=10)
+        ScoreAttempt.objects.create(nickname="Mint", score=10)
+        MigrationExecutor(connection).migrate([self.target])
+        self.assertFalse(Player.objects.exists())
+        # A pre-deploy worker still uses an unconditional instance save.
+        score.score = 80
+        score.save(update_fields=["score", "last_played_at"])
+        self.assertEqual(self.command(), "players_created=1 attempts_linked=1 bests_changed=1")
+        self.assertEqual(Score.objects.get(player__is_legacy=True).score, 80)
+        self.assertEqual(self.command(), self.unchanged)
+
+    def test_parallel_legacy_update_keeps_higher_score_and_both_attempts(self):
+        Score.objects.create(nickname="Mint", score=10)
+
+        def post(score):
+            return Client().post(SCORES_URL, {"nickname": "Mint", "score": score},
+                                 content_type="application/json")
+
+        response = self.race_before(
+            lambda sql: sql.startswith('UPDATE "scores_score" SET'),
+            lambda: post(80), lambda: self.assertEqual(post(90).status_code, 200),
+        )
+        self.assertEqual(response.json(), {"nickname": "Mint", "score": 90, "status": "kept"})
+        self.assertEqual(Score.objects.get().score, 90)
+        self.assertCountEqual(ScoreAttempt.objects.values_list("score", flat=True), [80, 90])
 
     def snapshot(self):
         return (
