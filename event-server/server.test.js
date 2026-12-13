@@ -190,6 +190,11 @@ test("startup saves abandoned runs and restores the input sequence for returning
 
   const socket = new WebSocket("ws://127.0.0.1:" + port);
   t.after(() => socket.terminate());
+  const stateTimes = [];
+  socket.on("message", raw => {
+    const packet = JSON.parse(raw);
+    if (packet.type === "state") stateTimes.push(packet.state.elapsed);
+  });
   await once(socket, "open");
   socket.send(JSON.stringify({ type: "auth", ticket }));
   const [message] = await once(socket, "message");
@@ -198,10 +203,18 @@ test("startup saves abandoned runs and restores the input sequence for returning
   assert.equal(ready.last_input_sequence, 41);
   assert.equal(ready.state.score, 720);
   socket.send(JSON.stringify({ type: "input", sequence: 42, keys: { right: true } }));
-  await waitFor(async () => {
+  socket.send(JSON.stringify({ type: "input", sequence: 43, keys: { right: false } }));
+  const saved = await waitFor(async () => {
     const raw = await redis.get("event:run:" + returning);
-    return raw && JSON.parse(raw).lastInputSequence === 42;
+    const checkpoint = raw && JSON.parse(raw);
+    return checkpoint?.lastInputSequence === 43 && stateTimes.length >= 3 && checkpoint;
   });
+  const stopped = JSON.parse(gunzipSync(Buffer.from(saved.stateGzip, "base64")));
+  assert.equal(stopped.input.right, false);
+  // Verify simulation time, independent of real timer jitter on the CI host.
+  for (let i = 1; i < stateTimes.length; i++) {
+    assert.equal(Math.round((stateTimes[i] - stateTimes[i - 1]) * 1000), 100);
+  }
   socket.close();
   await waitFor(() => finalized.has(returning));
   await waitFor(() => redis.get("event:finalize:saved:" + returning));
