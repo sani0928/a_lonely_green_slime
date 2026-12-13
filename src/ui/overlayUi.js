@@ -1,10 +1,9 @@
 /** 게임오버/업그레이드/일시정지 등 DOM 오버레이 콜백 */
-import { submitScore, fetchLeaderboard, submitFeedback } from "../api/scoreApi.js";
+import { fetchLeaderboard, playerLabel, ranking, submitFeedback } from "../api/scoreApi.js";
 import { renderBadgeSlots } from "./badgeSlotsUi.js";
 import { BADGES } from "../badges/badgeDefinitions.js";
 import { t, formatBold } from "../i18n.js";
 import { getDashboardStatsForOverlay } from "../systems/hudSystem.js";
-import { getNicknameForSubmit } from "./nicknameOverlay.js";
 import { formatPlaySecondsForLeaderboard } from "../utils/timeFormat.js";
 import {
   applyBgmEnabled,
@@ -15,6 +14,20 @@ import {
 
 let overlayTextsRefreshFn = null;
 
+export function scoreErrorKey(error) {
+  if (error.unrecorded) {
+    if (error.cause?.status === 401) return "overlay.credentialLost";
+    if (error.cause instanceof TypeError || error.cause?.name === "TimeoutError") return "overlay.runOffline";
+    return "overlay.unrecorded";
+  }
+  if (error.code === "run_expired") return "overlay.runExpired";
+  if (error.runStatus === "rejected") return "overlay.scoreRejected";
+  if (error.status === 401) return "overlay.credentialLost";
+  if (error.status === 429) return "overlay.scoreThrottled";
+  if (error instanceof TypeError || error.name === "TimeoutError") return "overlay.scoreOffline";
+  return "overlay.submitScoreFailed";
+}
+
 /**
  * 언어 변경 시 게임오버·리더보드·피드백·일시정지·확인 다이얼로그 등 모든 오버레이 문구를 다시 그립니다.
  * 설정에서 언어를 바꾼 뒤 호출하면 새로고침 없이 적용됩니다.
@@ -24,6 +37,7 @@ export function refreshOverlayTexts() {
 }
 
 export function setupOverlayCallbacks(phaserGame) {
+  ranking.prepare();
   const overlay = document.getElementById("overlay");
   const overlayTitle = overlay
     ? overlay.querySelector(".overlay-title")
@@ -43,9 +57,8 @@ export function setupOverlayCallbacks(phaserGame) {
   const feedbackModalClose = document.getElementById("feedback-modal-close");
   const feedbackModalHeader = document.getElementById("feedback-modal-header");
   let currentLeaderboardPeriod = "30d";
-  /** 게임 오버 오버레이에 표시한 최종 점수 — 제출 시 이 값을 사용해 화면·DB 불일치 방지 */
-  let lastGameOverScore = 0;
-  let lastGameOverPlaySeconds = null;
+  let ending = 0;
+  let leaderboardRequest = 0;
   const upgradeOverlay = document.getElementById("upgrade-overlay");
   const upgradeBadgeSlotsContainer = document.getElementById("upgrade-badge-slots");
   const upgradeOptionsContainer = document.getElementById("upgrade-options");
@@ -152,9 +165,11 @@ export function setupOverlayCallbacks(phaserGame) {
   }
 
   async function refreshLeaderboard() {
+    const request = ++leaderboardRequest;
     leaderboardList.innerHTML = "";
     try {
       const items = await fetchLeaderboard(20, currentLeaderboardPeriod);
+      if (request !== leaderboardRequest) return;
       if (!items || items.length === 0) {
         leaderboardList.innerHTML =
           '<div class="status-text">' + t("overlay.noScoresYet") + '</div>';
@@ -171,7 +186,7 @@ export function setupOverlayCallbacks(phaserGame) {
         const playTimeText = formatPlaySecondsForLeaderboard(item.play_seconds);
         const nameText = document.createElement("span");
         nameText.className = "leaderboard-name-text";
-        nameText.textContent = item.nickname || "";
+        nameText.textContent = playerLabel(item);
         name.appendChild(nameText);
         if (playTimeText) {
           const timeText = document.createElement("span");
@@ -188,6 +203,7 @@ export function setupOverlayCallbacks(phaserGame) {
         leaderboardList.appendChild(row);
       });
     } catch (err) {
+        if (request !== leaderboardRequest) return;
         const errEl = document.createElement("div");
         errEl.className = "status-text error";
         errEl.textContent = t("overlay.leaderboardFailed");
@@ -255,24 +271,13 @@ export function setupOverlayCallbacks(phaserGame) {
     });
   }
 
-  window.showGameOverOverlay = async (
-    score,
-    isClear = false,
-    baseScore = null,
-    playSeconds = null
-  ) => {
-    lastGameOverScore = typeof score === "number" ? score : 0;
-    lastGameOverPlaySeconds = playSeconds !== null &&
-      playSeconds !== undefined &&
-      Number.isFinite(Number(playSeconds))
-      ? Math.max(0, Number(playSeconds))
-      : null;
+  window.showGameOverOverlay = async ({ score, isClear, baseScore, nickname }, submission) => {
+    const endingId = ++ending;
+    ++leaderboardRequest;
+    leaderboardList.innerHTML = "";
     clearStatus();
-
-    const nicknameForSubmit =
-      typeof getNicknameForSubmit === "function" ? getNicknameForSubmit() : "";
     if (nicknameValue) {
-      nicknameValue.textContent = nicknameForSubmit || "";
+      nicknameValue.textContent = nickname;
     }
 
     if (overlayTitle) {
@@ -310,6 +315,7 @@ export function setupOverlayCallbacks(phaserGame) {
         scoreMultiplier.textContent = t("overlay.clearBonus");
         scoreMultiplier.classList.remove("visible");
         setTimeout(() => {
+          if (endingId !== ending) return;
           scoreMultiplier.classList.add("visible");
         }, 250);
       }
@@ -318,6 +324,7 @@ export function setupOverlayCallbacks(phaserGame) {
       setTimeout(() => {
         const start = performance.now();
         const step = (now) => {
+          if (endingId !== ending) return;
           const t = Math.min(1, (now - start) / duration);
           const current = Math.round(from + (to - from) * t);
           if (scoreText) {
@@ -338,59 +345,29 @@ export function setupOverlayCallbacks(phaserGame) {
     }
 
     overlay.classList.add("visible");
-    await refreshLeaderboard();
-
-    // 점수 자동 제출
+    setStatus(t("overlay.submittingScore"));
     try {
-      const submittingMsg = t("overlay.submittingScore");
-      if (nicknameValue) {
-        const baseName = nicknameForSubmit || "";
-        nicknameValue.textContent = baseName
-          ? `${baseName} / ${submittingMsg}`
-          : submittingMsg;
-      } else {
-        setStatus(submittingMsg);
-      }
-
-      const result = await submitScore(
-        nicknameForSubmit,
-        lastGameOverScore,
-        lastGameOverPlaySeconds
-      );
-
-      const submittedName =
-        (result && typeof result.nickname === "string" && result.nickname) ||
-        nicknameForSubmit ||
-        "";
-
+      const result = await submission;
+      if (endingId !== ending) return;
+      if (nicknameValue) nicknameValue.textContent = playerLabel(result) || nickname;
       let messageKey = "overlay.scoreSubmitted";
-      if (result && result.status === "created") {
+      if (result.run_status === "flagged") {
+        messageKey = "overlay.scoreFlagged";
+      } else if (result.run_status === "rejected") {
+        messageKey = "overlay.scoreRejected";
+      } else if (result.status === "created") {
         messageKey = "overlay.scoreCreated";
-      } else if (result && result.status === "updated") {
+      } else if (result.status === "updated") {
         messageKey = "overlay.scoreUpdated";
-      } else if (result && result.status === "kept") {
+      } else if (result.status === "kept") {
         messageKey = "overlay.scoreKept";
       }
-      const message = t(messageKey);
-
-      if (nicknameValue) {
-        nicknameValue.textContent = submittedName
-          ? `${submittedName}, ${message}`
-          : message;
-      }
-      clearStatus();
-      await refreshLeaderboard();
+      setStatus(t(messageKey), result.run_status === "rejected");
     } catch (err) {
-      const errMsg = err.message || t("overlay.submitScoreFailed");
-      if (nicknameValue) {
-        const baseName = nicknameForSubmit || "";
-        nicknameValue.textContent = baseName
-          ? `${baseName} / ${errMsg}`
-          : errMsg;
-      } else {
-        setStatus(errMsg, true);
-      }
+      if (endingId !== ending) return;
+      setStatus(t(scoreErrorKey(err)), true);
     }
+    await refreshLeaderboard();
   };
 
   let confirmReplaceOnYes = null;
@@ -770,12 +747,16 @@ export function setupOverlayCallbacks(phaserGame) {
 
   if (overlayMainBtn) {
     overlayMainBtn.addEventListener("click", () => {
+      ++ending;
+      ++leaderboardRequest;
       overlay.classList.remove("visible");
       phaserGame.scene.stop("MainScene");
       phaserGame.scene.start("MainMenu");
     });
   }
   restartBtn.addEventListener("click", () => {
+    ++ending;
+    ++leaderboardRequest;
     overlay.classList.remove("visible");
     phaserGame.scene.stop("MainScene");
     phaserGame.scene.start("MainScene");

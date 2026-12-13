@@ -85,6 +85,9 @@ class PlayerApiTests(TestCase):
         self.assertEqual(cookie["domain"], "")
         self.assertTrue(cookie["secure"])
         self.assertNotEqual(self.csrf_token, cookie.value)
+        self.assertIs(response.json()["scores_new_path_enabled"], True)
+        with self.settings(SCORES_NEW_PATH_ENABLED=False):
+            self.assertIs(self.browser.get(CSRF_URL, secure=True).json()["scores_new_path_enabled"], False)
 
     @override_settings(SCORES_NEW_PATH_ENABLED=False)
     def test_issuance_is_404_when_disabled_even_without_csrf_token(self):
@@ -353,6 +356,42 @@ class PlayerApiTests(TestCase):
         self.assertEqual(player.display_name, value)
         self.assertEqual(player.display_name_norm, value.casefold())
         self.assertEqual(len(player.display_name_norm), 96)
+
+    def test_cookie_swap_after_me_requires_confirmation_before_rename_or_run(self):
+        self.create(display_name="First")
+        first = self.get_me().json()
+        second = self.create(display_name="Second").json()
+        before = list(Player.objects.order_by("pk").values())
+        for method, path in ((self.browser.patch, ME_URL), (self.browser.post, "/api/scores/runs/")):
+            for wrong_id in (first["player_id"], None, ""):
+                data = {"expected_player_id": wrong_id, "display_name": "Wrong"}
+                with self.subTest(path=path, expected=wrong_id):
+                    self.assert_csrf_failed(self.unsafe(method, path, data, token=None))
+                    response = self.unsafe(method, path, data)
+                    self.assertEqual(response.status_code, 409)
+                    self.assertEqual(response.json(), {"code": "player_changed"})
+                    self.assertNotIn(CREDENTIAL_COOKIE, response.cookies)
+
+        self.assertEqual(list(Player.objects.order_by("pk").values()), before)
+        self.assertFalse(PlayerNameChange.objects.exists())
+        self.assertFalse(ScoreRun.objects.exists())
+        self.assertEqual(self.get_me().json(), second)
+        confirmed = {"expected_player_id": second["player_id"]}
+        renamed = self.unsafe(self.browser.patch, ME_URL, {**confirmed, "display_name": "Confirmed"})
+        self.assertEqual(renamed.status_code, 200)
+        self.assertEqual(renamed.json(), {**second, "display_name": "Confirmed"})
+        self.assertEqual(PlayerNameChange.objects.get().old_name, "Second")
+        self.assertEqual(self.unsafe(self.browser.post, "/api/scores/runs/", confirmed).status_code, 201)
+        self.assertEqual(str(ScoreRun.objects.get().player_id), second["player_id"])
+
+    def test_expected_player_id_cannot_authenticate_a_write(self):
+        player = self.create().json()
+        del self.browser.cookies[CREDENTIAL_COOKIE]
+        data = {"expected_player_id": player["player_id"], "display_name": "Wrong"}
+        for method, path in ((self.browser.patch, ME_URL), (self.browser.post, "/api/scores/runs/")):
+            self.assert_auth_error(self.unsafe(method, path, data), "credential_missing")
+        self.assertFalse(PlayerNameChange.objects.exists())
+        self.assertFalse(ScoreRun.objects.exists())
 
     def test_name_change_retains_tag_records_history_and_is_limited_to_one_per_day(self):
         with patch("django.utils.timezone.now", return_value=NOW):
