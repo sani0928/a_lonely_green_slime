@@ -19,6 +19,24 @@ from .session import remaining_session_ms
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
+LOCAL_CALLBACK = "http://127.0.0.1:5173/auth/google/callback/"
+LOCAL_RETURNS = ("/?event_signup=1", "/ko/?event_signup=1")
+
+
+def _redirect_uri(request):
+    # The marker selects a fixed flow. It is not proof of identity.
+    marker = request.headers.get("X-Slime-Local-OAuth")
+    if marker is None and settings.GOOGLE_OAUTH_REDIRECT_URI != LOCAL_CALLBACK:
+        return settings.GOOGLE_OAUTH_REDIRECT_URI
+    if (
+        marker == "1"
+        and settings.GOOGLE_OAUTH_LOCAL_ENABLED
+        and settings.RAILWAY_ENVIRONMENT_NAME == "develop"
+        and request.is_secure()
+        and request.get_host() == "frontend-develop-9127566e.up.railway.app"
+    ):
+        return LOCAL_CALLBACK
+    return None
 
 
 def _frontend_url(request):
@@ -35,8 +53,15 @@ def _frontend_url(request):
 
 @require_GET
 def google_login(request):
-    if not settings.GOOGLE_OAUTH_CLIENT_ID or not settings.GOOGLE_OAUTH_REDIRECT_URI:
+    redirect_uri = _redirect_uri(request)
+    if not settings.GOOGLE_OAUTH_CLIENT_ID or not redirect_uri:
         return HttpResponseBadRequest("Google OAuth is not configured.")
+    if redirect_uri == LOCAL_CALLBACK:
+        next_url = request.GET.get("next", LOCAL_RETURNS[0])
+        if next_url not in LOCAL_RETURNS:
+            return HttpResponseBadRequest("Invalid local return path.")
+    else:
+        next_url = _frontend_url(request)
     state = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(64)
@@ -44,10 +69,11 @@ def google_login(request):
     request.session["google_oauth_state"] = state
     request.session["google_oauth_nonce"] = nonce
     request.session["google_oauth_verifier"] = verifier
-    request.session["google_oauth_next"] = _frontend_url(request)
+    request.session["google_oauth_next"] = next_url
+    request.session["google_oauth_redirect_uri"] = redirect_uri
     params = {
         "client_id": settings.GOOGLE_OAUTH_CLIENT_ID,
-        "redirect_uri": settings.GOOGLE_OAUTH_REDIRECT_URI,
+        "redirect_uri": redirect_uri,
         "response_type": "code",
         "scope": "openid email profile",
         "state": state,
@@ -61,19 +87,28 @@ def google_login(request):
 
 @require_GET
 def google_callback(request):
+    redirect_uri = _redirect_uri(request)
+    # Existing web sessions started before this deployment used the web URI.
+    started_uri = request.session.get("google_oauth_redirect_uri", settings.GOOGLE_OAUTH_REDIRECT_URI)
+    if not redirect_uri or redirect_uri != started_uri:
+        return HttpResponseBadRequest("Invalid OAuth callback.")
     code = request.GET.get("code")
     state = request.GET.get("state")
-    expected_state = request.session.pop("google_oauth_state", None)
+    expected_state = request.session.get("google_oauth_state")
+    if not code or not state or not state.isascii() or not secrets.compare_digest(state, expected_state or ""):
+        return HttpResponseBadRequest("Invalid OAuth response.")
+    request.session.pop("google_oauth_redirect_uri", None)
+    request.session.pop("google_oauth_state")
     nonce = request.session.pop("google_oauth_nonce", None)
     verifier = request.session.pop("google_oauth_verifier", None)
     next_url = request.session.pop("google_oauth_next", "/")
-    if not code or not state or not secrets.compare_digest(state, expected_state or "") or not nonce or not verifier:
+    if not nonce or not verifier or (redirect_uri == LOCAL_CALLBACK and next_url not in LOCAL_RETURNS):
         return HttpResponseBadRequest("Invalid OAuth response.")
     body = urlencode({
         "code": code,
         "client_id": settings.GOOGLE_OAUTH_CLIENT_ID,
         "client_secret": settings.GOOGLE_OAUTH_CLIENT_SECRET,
-        "redirect_uri": settings.GOOGLE_OAUTH_REDIRECT_URI,
+        "redirect_uri": redirect_uri,
         "grant_type": "authorization_code",
         "code_verifier": verifier,
     }).encode()
@@ -88,7 +123,9 @@ def google_callback(request):
     account = GoogleAccount.objects.filter(google_sub=claims["sub"]).select_related("user").first()
     if account is None:
         request.session["google_pending_claims"] = {"sub": claims["sub"], "email": claims["email"]}
-        return HttpResponseRedirect(f"{settings.GAME_FRONTEND_URL}/?event_signup=1")
+        signup_url = next_url if redirect_uri == LOCAL_CALLBACK else f"{settings.GAME_FRONTEND_URL}/?event_signup=1"
+        return HttpResponseRedirect(signup_url)
+    request.session.pop("google_pending_claims", None)
     account.email = claims["email"]
     account.email_verified = True
     account.save(update_fields=["email", "email_verified", "updated_at"])

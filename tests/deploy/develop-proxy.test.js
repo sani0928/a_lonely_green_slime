@@ -8,8 +8,15 @@ import { developConfig, frontend } from "../../scripts/develop-proxy.mjs";
 // Use a loopback upstream in CI. No Railway access or real credentials.
 test("local Vite confines API, login and WebSocket traffic to develop", async t => {
   const seen = [];
+  const local = "http://127.0.0.1:5173/auth/google/callback/";
+  const google = "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=" + encodeURIComponent(local);
+  let redirect;
   const upstream = httpServer((req, res) => {
     seen.push(req);
+    if (redirect) {
+      res.setHeader("set-cookie", "sessionid=login; Path=/; Secure; HttpOnly; SameSite=Lax");
+      return res.writeHead(302, { location: redirect }).end();
+    }
     if (req.url === "/auth/redirect/") {
       return res.writeHead(302, { location: "https://example.org/" }).end();
     }
@@ -32,9 +39,11 @@ test("local Vite confines API, login and WebSocket traffic to develop", async t 
     assert.equal(options.target, options.ws ? "wss://nodejs-develop-231c841b.up.railway.app" : frontend);
     proxy[path] = { ...options, target: `http://127.0.0.1:${upstream.address().port}` };
   }
+  assert.equal(developConfig.server.port, 5173);
+  assert.equal(developConfig.server.strictPort, true);
   const vite = await createServer({
     ...developConfig, optimizeDeps: { noDiscovery: true },
-    server: { ...developConfig.server, port: 0, proxy, watch: null },
+    server: { ...developConfig.server, port: 52431, strictPort: false, proxy, watch: null },
   });
   t.after(() => vite.close());
   await vite.listen();
@@ -58,8 +67,25 @@ test("local Vite confines API, login and WebSocket traffic to develop", async t 
   assert.match(await (await get("/src/api/baseUrl.js")).text(), /"VITE_GAME_API_BASE_URL": window.location.origin/);
   assert.match(await (await get("/src/scenes/EventGameScene.js")).text(), /"DEV_EVENT_WS_URL": "ws:\/\/" \+ window.location.host/);
 
-  const login = await get("/auth/google/login/?next=https://example.org/");
-  assert.equal(login.headers.get("location"), frontend + "/auth/google/login/");
+  const login = "/auth/google/login/?next=%2Fko%2F%3Fevent_signup%3D1";
+  const callback = "/auth/google/callback/?code=test&state=test";
+  // node:fetch always sets Sec-Fetch-Mode to cors. Use node:http for navigations.
+  function navigate(path, headers = {}) {
+    return new Promise((resolve, reject) => {
+      const req = request(origin + path, {
+        headers: { "sec-fetch-mode": "navigate", "sec-fetch-dest": "document",
+          "sec-fetch-site": "cross-site", referer: "https://accounts.google.com/", ...headers },
+      }, res => { res.resume(); resolve(res); });
+      req.on("error", reject);
+      req.end();
+    });
+  }
+  assert.equal((await navigate(login)).statusCode, 403);
+  assert.equal((await navigate("/auth/me/")).statusCode, 403);
+  assert.equal((await navigate(callback, { referer: "https://example.org/" })).statusCode, 403);
+  assert.equal((await navigate(callback, { "sec-fetch-dest": "iframe" })).statusCode, 403);
+  assert.equal((await navigate(callback, { origin: "https://example.org" })).statusCode, 403);
+  assert.equal((await get(login, { method: "POST", headers: { origin } })).status, 405);
   assert.equal((await get("/api/events/internal/finalize/")).status, 404);
   assert.equal((await get("/api/events/entry/", { method: "POST" })).status, 403);
   const foreign = "http://127.0.0.1:1";
@@ -98,4 +124,30 @@ test("local Vite confines API, login and WebSocket traffic to develop", async t 
   assert.equal(seen[2].url, "/");
   assert.equal(seen[2].headers.origin, frontend);
   assert.equal(seen[2].headers.cookie, undefined);
+
+  redirect = google;
+  const initial = await get(login);
+  assert.equal(initial.headers.get("location"), google);
+  assert.match(initial.headers.get("set-cookie"), /^__Host-slime-dev-sessionid=login; Path=\/; Secure; HttpOnly; SameSite=Lax$/);
+  assert.equal(seen.at(-1).headers["x-slime-local-oauth"], "1");
+  for (const path of ["/?event_signup=1", "/ko/?event_signup=1"]) {
+    redirect = path;
+    const back = await navigate(callback, { cookie: "__Host-slime-dev-sessionid=login" });
+    assert.equal(back.statusCode, 302);
+    assert.equal(back.headers.location, path);
+    assert.equal(back.headers["referrer-policy"], "no-referrer");
+    assert.equal(seen.at(-1).headers.cookie, "sessionid=login");
+    assert.equal(seen.at(-1).headers["x-slime-local-oauth"], "1");
+  }
+  for (const [path, target] of [
+    [login, google + "&redirect_uri=https://example.org/"], [login, google.replace("5173", "5174")],
+    [login, google.replace("accounts.google.com", "accounts.google.com.example.org")],
+    [callback, "//example.org/"], [callback, "/?event_signup=1&sessionid=unsafe"], [callback, google],
+  ]) {
+    redirect = target;
+    const blocked = await get(path);
+    assert.equal(blocked.status, 502);
+    assert.equal(blocked.headers.get("location"), null);
+    assert.equal(blocked.headers.get("set-cookie"), null);
+  }
 });

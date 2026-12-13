@@ -45,6 +45,9 @@ Railway 서비스 설정에서 Dockerfile 경로와 헬스 경로를 지정한�
 1. [Google Auth Platform](https://console.cloud.google.com/auth/clients)에서 개발 전용 웹 애플리케이션 클라이언트를 만든다. [Audience](https://console.cloud.google.com/auth/audience)에서 테스트 사용자를 지정한다. [서버 방식](https://developers.google.com/identity/protocols/oauth2/web-server)이므로 JavaScript origin 등록은 필수가 아니다.
 2. 브라우저 origin은 `https://frontend-develop-9127566e.up.railway.app`이다. 승인된 리디렉션 URI는 `https://frontend-develop-9127566e.up.railway.app/auth/google/callback/`이다. 끝 슬래시를 포함한다. 개발 콜백에 Django 직접 주소를 쓰면 로그인 시 저장한 세션 쿠키가 전달되지 않는다.
 3. develop의 django에만 `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`, `GOOGLE_OAUTH_REDIRECT_URI`를 입력한다. 브랜치에 관리자 정적 파일 수정이 반영됐는지 확인한 후 해당 서비스만 다시 배포한다. OAuth 클라이언트가 없을 때는 로그인 및 실제 이벤트 E2E를 미검증으로 남긴다.
+4. 로컬 개발을 지원하려면 같은 개발용 웹 클라이언트의 승인된 리디렉션 URI에 `http://127.0.0.1:5173/auth/google/callback/`을 추가한다. 기존 Railway URI와 `GOOGLE_OAUTH_REDIRECT_URI`, `GAME_FRONTEND_URL`은 유지한다. [Google의 웹 서버 리디렉션 규칙](https://developers.google.com/identity/protocols/oauth2/web-server#uri-validation)에 따라 루프백 IP를 사용한다.
+5. Railway develop의 django에만 `GOOGLE_OAUTH_LOCAL_ENABLED=1`을 설정한다. `RAILWAY_ENVIRONMENT_NAME=develop`과 개발 프런트의 HTTPS 호스트도 검사한다. CORS·CSRF 허용 목록, 쿠키 정책과 운영 설정은 변경하지 않는다. 로컬에는 서버 키가 필요 없다.
+6. `npm run dev`에서 Vite가 로그인 시작과 콜백을 같은 출처로 중계한다. Django는 세션에 저장한 리디렉션 URI와 state를 대조하고 서버에서 코드를 교환한다. Google 인증 이후 로컬 복귀 경로는 `/?event_signup=1`과 `/ko/?event_signup=1`만 허용한다. 기능을 끌 때는 개발 django의 `GOOGLE_OAUTH_LOCAL_ENABLED`를 제거한다.
 
 ## 승인, 전환, 롤백
 

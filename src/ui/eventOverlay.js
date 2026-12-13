@@ -1,4 +1,7 @@
-import { acceptEventConsent, completeEventSignup, createEventEntry, getEventLeaderboard, googleEventLogin } from "../api/eventApi.js";
+import {
+  acceptEventConsent, completeEventSignup, createEventEntry, eventReturnPath,
+  getEventLeaderboard, googleEventLogin, googleEventLogout, localGoogleLogin,
+} from "../api/eventApi.js";
 import { getLocale, t } from "../i18n.js";
 
 let overlay;
@@ -16,7 +19,12 @@ function ensureOverlay() {
       <p id="event-status-text" class="overlay-score"></p>
       <div id="event-signup-row" class="field-row" hidden><input id="event-nickname-input" maxlength="32" /><button id="event-signup-btn" class="primary-btn"></button></div>
       <label id="event-consent-row" class="event-consent-row" hidden><input id="event-consent" type="checkbox" /><span id="event-consent-label"></span></label>
-      <div class="event-overlay-actions"><button id="event-login-btn" class="primary-btn"></button><button id="event-play-btn" class="primary-btn" hidden></button><button id="event-close-btn" class="secondary-btn"></button></div>
+      <div class="event-overlay-actions">
+        <button id="event-login-btn" class="primary-btn"></button>
+        <button id="event-play-btn" class="primary-btn" hidden></button>
+        <button id="event-logout-btn" class="secondary-btn" hidden></button>
+        <button id="event-close-btn" class="secondary-btn"></button>
+      </div>
       <div class="event-board-grid"><section><h3 id="event-high-score-title"></h3><ol id="event-high-score-list"></ol></section><section><h3 id="event-aggregate-title"></h3><ol id="event-aggregate-list"></ol></section></div>
     </div>`;
   document.body.appendChild(overlay);
@@ -39,6 +47,7 @@ function applyTranslations(el) {
   el.querySelector("#event-signup-btn").textContent = t("event.createNickname");
   el.querySelector("#event-consent-label").textContent = t("event.consent");
   el.querySelector("#event-login-btn").textContent = t("event.googleLogin");
+  el.querySelector("#event-logout-btn").textContent = t("event.googleLogout");
   el.querySelector("#event-play-btn").textContent = t("event.enter");
   el.querySelector("#event-close-btn").textContent = t("common.close");
   el.querySelector("#event-high-score-title").textContent = t("event.highestScore");
@@ -49,6 +58,7 @@ export async function showEventOverlay(scene) {
   const el = ensureOverlay();
   const statusText = el.querySelector("#event-status-text");
   const loginBtn = el.querySelector("#event-login-btn");
+  const logoutBtn = el.querySelector("#event-logout-btn");
   const playBtn = el.querySelector("#event-play-btn");
   const closeBtn = el.querySelector("#event-close-btn");
   const signupRow = el.querySelector("#event-signup-row");
@@ -69,8 +79,17 @@ export async function showEventOverlay(scene) {
   el.querySelector(".guide-overlay-backdrop").onclick = close;
   closeBtn.onclick = close;
   loginBtn.onclick = () => googleEventLogin();
+  logoutBtn.onclick = async () => {
+    logoutBtn.disabled = true;
+    try {
+      await googleEventLogout();
+    } catch {
+      logoutBtn.disabled = false;
+      statusText.textContent = t("event.requestFailed");
+    }
+  };
   signupBtn.onclick = async () => {
-    try { await completeEventSignup(signupInput.value.trim()); window.location.assign("/"); } catch (error) { statusText.textContent = t("event.requestFailed"); }
+    try { await completeEventSignup(signupInput.value.trim()); window.location.assign(eventReturnPath()); } catch (error) { statusText.textContent = t("event.requestFailed"); }
   };
   playBtn.onclick = async () => {
     try {
@@ -96,7 +115,7 @@ export async function showEventOverlay(scene) {
   session.openEvent(el.querySelector("#event-title"), (status) => {
     if (!status) {
       activeRunId = null;
-      signupRow.hidden = consentRow.hidden = loginBtn.hidden = playBtn.hidden = true;
+      signupRow.hidden = consentRow.hidden = loginBtn.hidden = logoutBtn.hidden = playBtn.hidden = true;
       statusText.textContent = status === null ? t("event.requestFailed") : "";
       return;
     }
@@ -108,6 +127,7 @@ export async function showEventOverlay(scene) {
     consentRow.hidden = !status.authenticated || status.signup_required || !canEnter || Boolean(activeRunId) || !status.authoritative_ready;
     if (consentRow.hidden) consent.checked = false;
     loginBtn.hidden = status.authenticated || status.signup_required;
+    logoutBtn.hidden = !localGoogleLogin || !(status.authenticated || status.signup_required);
     playBtn.hidden = !status.authenticated || status.signup_required || (!canEnter && !activeRunId) || !status.authoritative_ready;
     playBtn.textContent = t(activeRunId ? "event.resume" : "event.enter");
     if (status.status === "maintenance") statusText.textContent = t("event.maintenance");

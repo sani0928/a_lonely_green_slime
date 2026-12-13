@@ -44,7 +44,15 @@ export function storeEventRun(runId) {
   } catch {}
 }
 export const completeEventSignup = (nickname) => request("/auth/signup/", { method: "POST", body: JSON.stringify({ nickname }) });
+export const localGoogleLogin = import.meta.env?.LOCAL_GOOGLE_LOGIN === true;
+export const eventReturnPath = () => localGoogleLogin && window.location.pathname === "/ko/" ? "/ko/" : "/";
 export const googleEventLogin = () => {
-  const returnTo = `${window.location.origin}/?event_signup=1`;
+  const origin = localGoogleLogin ? "" : window.location.origin;
+  const returnTo = `${origin}${eventReturnPath()}?event_signup=1`;
   window.location.assign(`${API_BASE_URL}/auth/google/login/?next=${encodeURIComponent(returnTo)}`);
 };
+export async function googleEventLogout() {
+  await request("/auth/logout/", { method: "POST", body: "{}" });
+  storeEventRun(null);
+  window.location.replace(eventReturnPath());
+}
