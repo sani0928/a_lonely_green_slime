@@ -18,13 +18,19 @@ class GoogleSessionTests(TestCase):
             self.assertFalse(self.client.get(path).json()["authenticated"])
 
         GoogleAccount.objects.create(user=user, google_sub="test", event_nickname="W" * 32)
-        Session.objects.filter(pk=self.client.session.session_key).update(
-            expire_date=timezone.now() + timedelta(minutes=2)
-        )
+        expiry = timezone.now() + timedelta(minutes=2)
+        Session.objects.filter(pk=self.client.session.session_key).update(expire_date=expiry)
         for path in self.endpoints:
+            started = timezone.now()
             status = self.client.get(path).json()
             self.assertTrue(status["authenticated"])
             self.assertTrue(0 < status["session_remaining_ms"] <= 120_000)
+            checked_ms = status["session_checked_at_ms"]
+            self.assertGreaterEqual(checked_ms, int(started.timestamp() * 1000))
+            self.assertLessEqual(checked_ms, int(timezone.now().timestamp() * 1000))
+            self.assertAlmostEqual(
+                checked_ms + status["session_remaining_ms"], int(expiry.timestamp() * 1000), delta=1
+            )
             self.assertNotIn("email", status)
 
         self.client.post("/auth/logout/")
@@ -32,3 +38,4 @@ class GoogleSessionTests(TestCase):
             status = self.client.get(path).json()
             self.assertFalse(status["authenticated"])
             self.assertNotIn("session_remaining_ms", status)
+            self.assertNotIn("session_checked_at_ms", status)

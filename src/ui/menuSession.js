@@ -22,7 +22,7 @@ export function mountMenuSession(loadAccount, loadEvent) {
     renderEvent?.(undefined); // Clear stale actions while checking.
   }
 
-  async function refresh() {
+  async function refresh(canRetry = true) {
     if (disposed) return;
     reset();
     request = new AbortController();
@@ -39,9 +39,20 @@ export function mountMenuSession(loadAccount, loadEvent) {
     if (status.authenticated && !status.signup_required) {
       // Older servers omit the lifetime. Never infer login from a local Player.
       if (status.session_remaining_ms !== undefined) {
-        const remaining = status.session_remaining_ms - (Date.now() - started);
+        // Time before the DB check is already reflected in the lifetime.
+        const received = Date.now();
+        const checked = status.session_checked_at_ms;
+        const comparable = Number.isFinite(checked) && started <= checked && checked <= received;
+        const remaining = status.session_remaining_ms - (comparable ? received - checked : 0);
         if (!Number.isFinite(status.session_remaining_ms) || remaining <= 0) {
           renderEvent?.({ ...status, authenticated: false, active_run_id: null });
+          return;
+        }
+        // With clock skew or a legacy server, the response may already be
+        // expired. Confirm once only if the request lasted at least its TTL.
+        if (!comparable && received - started >= remaining) {
+          if (canRetry) return refresh(false);
+          renderEvent?.(null);
           return;
         }
         // A larger setTimeout overflows to a near-zero delay in browsers.

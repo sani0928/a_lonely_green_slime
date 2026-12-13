@@ -15,7 +15,7 @@ from django.views.decorators.http import require_GET, require_POST
 from redis.exceptions import RedisError
 
 from accounts.models import EventConsent
-from accounts.session import remaining_session_ms
+from accounts.session import session_timing
 from .models import EventRun
 from .services import CONSENT_VERSION, MAX_RUN_SECONDS, event_status, make_ticket, ranking_rows, refresh_prizes, state_hash
 
@@ -66,7 +66,7 @@ def current(request):
     data = _serialize_status(request)
     data["signup_required"] = bool(request.session.get("google_pending_claims"))
     if data["authenticated"]:
-        data["session_remaining_ms"] = remaining_session_ms(request)
+        data.update(session_timing(request))
     return JsonResponse(data)
 
 

@@ -14,7 +14,7 @@ from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token
 
 from .models import GoogleAccount
-from .session import remaining_session_ms
+from .session import session_timing
 
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -128,7 +128,7 @@ def me(request):
     return JsonResponse({
         "authenticated": True,
         "nickname": request.user.google_account.event_nickname,
-        "session_remaining_ms": remaining_session_ms(request),
+        **session_timing(request),
     })
 
 
